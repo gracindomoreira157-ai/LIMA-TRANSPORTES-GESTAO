@@ -1,0 +1,8 @@
+{
+  "name": "LIMA TRANSPORTES GESTÃO",
+  "description": "Plataforma SaaS multiempresa para gestão de transportadoras, fretes, frota, orçamentos em PDF, controle financeiro e assinaturas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

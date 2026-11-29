@@ -1,0 +1,449 @@
+{
+  "entities": {
+    "Plan": {
+      "title": "Plan",
+      "description": "Configurable SaaS subscription plan (Básico or Profissional).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["basico", "profissional"], "maxLength": 32 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "tagline": { "type": "string", "maxLength": 140 },
+        "priceMonthly": { "type": "number" },
+        "currency": { "type": "string", "enum": ["BRL"], "maxLength": 8 },
+        "maxVehicles": { "type": "number" },
+        "maxFreightsPerMonth": { "type": "number" },
+        "features": { "type": "array" },
+        "mpPreapprovalPlanId": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "tagline", "priceMonthly", "currency", "maxVehicles", "maxFreightsPerMonth", "features", "active", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated platform user profile with strict 5-role RBAC.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "PLATFORM_ADMIN", "COMPANY_OWNER", "COMPANY_ADMIN", "EMPLOYEE"], "maxLength": 24 },
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "tenantId", "active", "createdAt", "updatedAt"]
+    },
+    "SuperadminMarker": {
+      "title": "SuperadminMarker",
+      "description": "Protected server-configured SUPER_ADMIN registry.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "PlatformAdmin": {
+      "title": "PlatformAdmin",
+      "description": "Invited platform administrator with configurable permissions and no private tenant financial access.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "permissions": { "type": "object" },
+        "active": { "type": "boolean" },
+        "invitedByUid": { "type": "string", "maxLength": 128 },
+        "inviteId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "permissions", "active", "invitedByUid", "createdAt", "updatedAt"]
+    },
+    "PlatformInvite": {
+      "title": "PlatformInvite",
+      "description": "Invitation created exclusively by SUPER_ADMIN for a PLATFORM_ADMIN.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "permissions": { "type": "object" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "revoked"], "maxLength": 24 },
+        "invitedByUid": { "type": "string", "maxLength": 128 },
+        "invitedByEmail": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "displayName", "permissions", "status", "invitedByUid", "invitedByEmail", "createdAt", "updatedAt"]
+    },
+    "Tenant": {
+      "title": "Tenant",
+      "description": "Subscriber carrier company isolated by tenantId with 7-day server-calculated trial.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerEmail": { "type": "string", "maxLength": 160 },
+        "companyName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "cnpj": { "type": "string", "maxLength": 24 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "city": { "type": "string", "maxLength": 80 },
+        "state": { "type": "string", "maxLength": 4 },
+        "planId": { "type": "string", "enum": ["basico", "profissional"], "maxLength": 32 },
+        "status": { "type": "string", "enum": ["trial", "active", "past_due", "blocked", "cancelled"], "maxLength": 24 },
+        "trialStartAt": { "type": "string", "format": "date-time" },
+        "trialEndAt": { "type": "string", "format": "date-time" },
+        "trialEndsAt": { "type": "string", "maxLength": 32 },
+        "currentPeriodEnd": { "type": "string", "maxLength": 32 },
+        "accessExpiresAt": { "type": "string", "format": "date-time" },
+        "blockedReason": { "type": "string", "maxLength": 240 },
+        "mpPreapprovalId": { "type": "string", "maxLength": 128 },
+        "mpStatus": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "ownerEmail", "companyName", "planId", "status", "trialStartAt", "trialEndAt", "trialEndsAt", "currentPeriodEnd", "accessExpiresAt", "createdAt", "updatedAt"]
+    },
+    "TenantMember": {
+      "title": "TenantMember",
+      "description": "Member of a carrier company (COMPANY_OWNER, COMPANY_ADMIN, EMPLOYEE) with granular permissions.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["COMPANY_OWNER", "COMPANY_ADMIN", "EMPLOYEE"], "maxLength": 24 },
+        "permissions": { "type": "object" },
+        "active": { "type": "boolean" },
+        "inviteId": { "type": "string", "maxLength": 128 },
+        "invitedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "tenantId", "email", "displayName", "role", "permissions", "active", "createdAt", "updatedAt"]
+    },
+    "CompanyInvite": {
+      "title": "CompanyInvite",
+      "description": "Invitation for COMPANY_ADMIN or EMPLOYEE belonging to a specific tenant.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["COMPANY_ADMIN", "EMPLOYEE"], "maxLength": 24 },
+        "permissions": { "type": "object" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "revoked"], "maxLength": 24 },
+        "invitedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "companyName", "email", "displayName", "role", "permissions", "status", "invitedByUid", "createdAt", "updatedAt"]
+    },
+    "Client": {
+      "title": "Client",
+      "description": "Carrier customer belonging to a tenant.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "document": { "type": "string", "maxLength": 24 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 160 },
+        "city": { "type": "string", "maxLength": 80 },
+        "state": { "type": "string", "maxLength": 4 },
+        "address": { "type": "string", "maxLength": 200 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerUid", "name", "active", "createdAt", "updatedAt"]
+    },
+    "Vehicle": {
+      "title": "Vehicle",
+      "description": "Fleet vehicle belonging to a tenant.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plate": { "type": "string", "minLength": 5, "maxLength": 16 },
+        "model": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "brand": { "type": "string", "maxLength": 60 },
+        "year": { "type": "number" },
+        "type": { "type": "string", "enum": ["Truck", "Carreta", "Bitrem", "VUC", "Toco", "Utilitário"], "maxLength": 32 },
+        "driverName": { "type": "string", "maxLength": 100 },
+        "driverPhone": { "type": "string", "maxLength": 32 },
+        "capacityKg": { "type": "number" },
+        "status": { "type": "string", "enum": ["available", "in_transit", "maintenance"], "maxLength": 24 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerUid", "plate", "model", "type", "status", "createdAt", "updatedAt"]
+    },
+    "Freight": {
+      "title": "Freight",
+      "description": "Freight order with automatic profit calculation.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "vehicleId": { "type": "string", "maxLength": 128 },
+        "vehiclePlate": { "type": "string", "maxLength": 16 },
+        "driverName": { "type": "string", "maxLength": 100 },
+        "origin": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "destination": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "distanceKm": { "type": "number" },
+        "cargoDescription": { "type": "string", "maxLength": 200 },
+        "weightKg": { "type": "number" },
+        "freightValue": { "type": "number" },
+        "totalExpenses": { "type": "number" },
+        "netProfit": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["pix", "dinheiro", "cartao", "transferencia"], "maxLength": 24 },
+        "paymentStatus": { "type": "string", "enum": ["pending", "partial", "paid"], "maxLength": 24 },
+        "status": { "type": "string", "enum": ["scheduled", "in_transit", "delivered", "cancelled"], "maxLength": 24 },
+        "departureDate": { "type": "string", "maxLength": 32 },
+        "deliveryDate": { "type": "string", "maxLength": 32 },
+        "notes": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerUid", "code", "clientName", "origin", "destination", "freightValue", "totalExpenses", "netProfit", "paymentMethod", "paymentStatus", "status", "departureDate", "createdAt", "updatedAt"]
+    },
+    "FreightExpense": {
+      "title": "FreightExpense",
+      "description": "Individual expense linked to a specific freight.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "freightId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "freightCode": { "type": "string", "maxLength": 32 },
+        "category": { "type": "string", "enum": ["combustivel", "pedagio", "manutencao", "diaria_motorista", "alimentacao", "outros"], "maxLength": 32 },
+        "description": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 32 },
+        "paymentMethod": { "type": "string", "enum": ["pix", "dinheiro", "cartao", "transferencia"], "maxLength": 24 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerUid", "freightId", "freightCode", "category", "description", "amount", "date", "paymentMethod", "createdAt", "updatedAt"]
+    },
+    "Quote": {
+      "title": "Quote",
+      "description": "Transport quote with PDF export and WhatsApp sharing.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "clientPhone": { "type": "string", "maxLength": 32 },
+        "origin": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "destination": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "distanceKm": { "type": "number" },
+        "cargoDescription": { "type": "string", "maxLength": 200 },
+        "weightKg": { "type": "number" },
+        "estimatedCost": { "type": "number" },
+        "freightPrice": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["pix", "dinheiro", "cartao", "transferencia"], "maxLength": 24 },
+        "validUntil": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["draft", "sent", "approved", "rejected", "converted"], "maxLength": 24 },
+        "notes": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerUid", "code", "clientName", "origin", "destination", "freightPrice", "paymentMethod", "validUntil", "status", "createdAt", "updatedAt"]
+    },
+    "Revenue": {
+      "title": "Revenue",
+      "description": "Realized revenue entry for a tenant.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "description": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "maxLength": 120 },
+        "freightId": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 32 },
+        "paymentMethod": { "type": "string", "enum": ["pix", "dinheiro", "cartao", "transferencia"], "maxLength": 24 },
+        "category": { "type": "string", "enum": ["frete", "servico_extra", "outros"], "maxLength": 32 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerUid", "description", "amount", "date", "paymentMethod", "category", "createdAt", "updatedAt"]
+    },
+    "GeneralExpense": {
+      "title": "GeneralExpense",
+      "description": "General operational expense of the carrier company.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "description": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["aluguel", "salarios", "impostos", "seguro", "manutencao_frota", "administrativo", "outros"], "maxLength": 32 },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 32 },
+        "paymentMethod": { "type": "string", "enum": ["pix", "dinheiro", "cartao", "transferencia"], "maxLength": 24 },
+        "status": { "type": "string", "enum": ["paid", "pending"], "maxLength": 24 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerUid", "description", "category", "amount", "date", "paymentMethod", "status", "createdAt", "updatedAt"]
+    },
+    "Receivable": {
+      "title": "Receivable",
+      "description": "Accounts receivable item for a tenant.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "description": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "freightId": { "type": "string", "maxLength": 128 },
+        "freightCode": { "type": "string", "maxLength": 32 },
+        "amount": { "type": "number" },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "paidDate": { "type": "string", "maxLength": 32 },
+        "paymentMethod": { "type": "string", "enum": ["pix", "dinheiro", "cartao", "transferencia"], "maxLength": 24 },
+        "status": { "type": "string", "enum": ["pending", "paid", "overdue"], "maxLength": 24 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerUid", "description", "clientName", "amount", "dueDate", "paymentMethod", "status", "createdAt", "updatedAt"]
+    },
+    "SubscriptionInvoice": {
+      "title": "SubscriptionInvoice",
+      "description": "Monthly SaaS subscription invoice managed by platform admins.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyName": { "type": "string", "maxLength": 120 },
+        "planId": { "type": "string", "enum": ["basico", "profissional"], "maxLength": 32 },
+        "amount": { "type": "number" },
+        "referenceMonth": { "type": "string", "maxLength": 16 },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "paidAt": { "type": "string", "maxLength": 32 },
+        "paymentMethod": { "type": "string", "enum": ["pix", "dinheiro", "cartao", "transferencia", "mercadopago"], "maxLength": 24 },
+        "status": { "type": "string", "enum": ["pending", "paid", "overdue", "cancelled"], "maxLength": 24 },
+        "mpPaymentId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerUid", "companyName", "planId", "amount", "referenceMonth", "dueDate", "paymentMethod", "status", "createdAt", "updatedAt"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Support request accessible even when subscriber subscription is blocked.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyName": { "type": "string", "maxLength": 120 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 5, "maxLength": 1500 },
+        "priority": { "type": "string", "enum": ["normal", "urgent"], "maxLength": 16 },
+        "status": { "type": "string", "enum": ["open", "in_progress", "resolved"], "maxLength": 24 },
+        "adminReply": { "type": "string", "maxLength": 1500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerUid", "companyName", "userEmail", "subject", "message", "priority", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/plans/{planId}": {
+      "schema": { "$ref": "#/entities/Plan" },
+      "description": "Subscription plans (basico, profissional)."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles with 5-role RBAC."
+    },
+    "/superadmins/{userId}": {
+      "schema": { "$ref": "#/entities/SuperadminMarker" },
+      "description": "Protected SUPER_ADMIN registry."
+    },
+    "/platformAdmins/{userId}": {
+      "schema": { "$ref": "#/entities/PlatformAdmin" },
+      "description": "Invited PLATFORM_ADMIN profiles with configurable permissions."
+    },
+    "/platformInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/PlatformInvite" },
+      "description": "Platform admin invitations managed by SUPER_ADMIN."
+    },
+    "/companyInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/CompanyInvite" },
+      "description": "Company employee/admin invitations."
+    },
+    "/tenants/{tenantId}": {
+      "schema": { "$ref": "#/entities/Tenant" },
+      "description": "Tenant carrier accounts isolated by tenantId."
+    },
+    "/tenants/{tenantId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/TenantMember" },
+      "description": "Company team members with granular module permissions."
+    },
+    "/tenants/{tenantId}/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/Client" },
+      "description": "Tenant-isolated clients."
+    },
+    "/tenants/{tenantId}/vehicles/{vehicleId}": {
+      "schema": { "$ref": "#/entities/Vehicle" },
+      "description": "Tenant-isolated fleet vehicles."
+    },
+    "/tenants/{tenantId}/freights/{freightId}": {
+      "schema": { "$ref": "#/entities/Freight" },
+      "description": "Tenant-isolated freights."
+    },
+    "/tenants/{tenantId}/freightExpenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/FreightExpense" },
+      "description": "Tenant-isolated freight expenses."
+    },
+    "/tenants/{tenantId}/quotes/{quoteId}": {
+      "schema": { "$ref": "#/entities/Quote" },
+      "description": "Tenant-isolated transport quotes."
+    },
+    "/tenants/{tenantId}/revenues/{revenueId}": {
+      "schema": { "$ref": "#/entities/Revenue" },
+      "description": "Tenant-isolated revenues."
+    },
+    "/tenants/{tenantId}/generalExpenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/GeneralExpense" },
+      "description": "Tenant-isolated general expenses."
+    },
+    "/tenants/{tenantId}/receivables/{receivableId}": {
+      "schema": { "$ref": "#/entities/Receivable" },
+      "description": "Tenant-isolated accounts receivable."
+    },
+    "/subscriptionInvoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/SubscriptionInvoice" },
+      "description": "SaaS subscription billing invoices."
+    },
+    "/supportTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "Subscriber support tickets."
+    }
+  }
+}

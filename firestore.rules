@@ -1,0 +1,998 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Connection health check
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // --- Core Security Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isSuperAdminEmail() {
+      return isVerifiedUser() && request.auth.token.email == 'gracindomoreira157@gmail.com';
+    }
+
+    function isSuperAdmin() {
+      return isSuperAdminEmail()
+        || (isVerifiedUser() && exists(/databases/$(database)/documents/superadmins/$(request.auth.uid)));
+    }
+
+    function platformAdminDoc() {
+      return get(/databases/$(database)/documents/platformAdmins/$(request.auth.uid));
+    }
+
+    function isPlatformAdmin() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/platformAdmins/$(request.auth.uid))
+        && platformAdminDoc().data.active == true;
+    }
+
+    function hasPlatformPerm(perm) {
+      return isSuperAdmin()
+        || (isPlatformAdmin() && platformAdminDoc().data.permissions[perm] == true);
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function tenantDoc(tenantId) {
+      return get(/databases/$(database)/documents/tenants/$(tenantId));
+    }
+
+    function memberDoc(tenantId) {
+      return get(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid));
+    }
+
+    function isTenantOwner(tenantId) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/tenants/$(tenantId))
+        && tenantDoc(tenantId).data.ownerUid == request.auth.uid;
+    }
+
+    function isActiveTenantMember(tenantId) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid))
+        && memberDoc(tenantId).data.active == true
+        && memberDoc(tenantId).data.tenantId == tenantId;
+    }
+
+    function hasTenantModulePerm(tenantId, moduleKey) {
+      return isTenantOwner(tenantId)
+        || (
+          isActiveTenantMember(tenantId)
+          && (
+            memberDoc(tenantId).data.role == 'COMPANY_OWNER'
+            || memberDoc(tenantId).data.permissions[moduleKey] == true
+          )
+        );
+    }
+
+    function isTenantOperational(tenantId) {
+      return exists(/databases/$(database)/documents/tenants/$(tenantId))
+        && (
+          (
+            tenantDoc(tenantId).data.status == 'trial'
+            && (
+              ('trialEndAt' in tenantDoc(tenantId).data && tenantDoc(tenantId).data.trialEndAt > request.time)
+              || (!('trialEndAt' in tenantDoc(tenantId).data) && tenantDoc(tenantId).data.accessExpiresAt > request.time)
+            )
+          )
+          || (tenantDoc(tenantId).data.status == 'active' && tenantDoc(tenantId).data.accessExpiresAt > request.time)
+        );
+    }
+
+    function isValidPaymentMethod(m) {
+      return m in ['pix', 'dinheiro', 'cartao', 'transferencia'];
+    }
+
+    function isValidCompanyPermissions(p) {
+      return p is map
+        && p.keys().hasAll(['dashboard', 'clients', 'vehicles', 'freights', 'quotes', 'financial', 'reports', 'team', 'billing'])
+        && p.keys().hasOnly(['dashboard', 'clients', 'vehicles', 'freights', 'quotes', 'financial', 'reports', 'team', 'billing'])
+        && p.dashboard is bool
+        && p.clients is bool
+        && p.vehicles is bool
+        && p.freights is bool
+        && p.quotes is bool
+        && p.financial is bool
+        && p.reports is bool
+        && p.team is bool
+        && p.billing is bool;
+    }
+
+    function isValidPlatformPermissions(p) {
+      return p is map
+        && p.keys().hasAll(['viewPlatformMetrics', 'manageTenants', 'managePlans', 'manageBilling', 'manageSupport'])
+        && p.keys().hasOnly(['viewPlatformMetrics', 'manageTenants', 'managePlans', 'manageBilling', 'manageSupport'])
+        && p.viewPlatformMetrics is bool
+        && p.manageTenants is bool
+        && p.managePlans is bool
+        && p.manageBilling is bool
+        && p.manageSupport is bool;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidPlan(data) {
+      return data.keys().hasAll(['id', 'name', 'tagline', 'priceMonthly', 'currency', 'maxVehicles', 'maxFreightsPerMonth', 'features', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'tagline', 'priceMonthly', 'currency', 'maxVehicles', 'maxFreightsPerMonth', 'features', 'mpPreapprovalPlanId', 'active', 'updatedAt'])
+        && data.id in ['basico', 'profissional']
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 60
+        && data.tagline is string && data.tagline.size() <= 140
+        && data.priceMonthly is number && data.priceMonthly > 0 && data.priceMonthly <= 100000
+        && data.currency == 'BRL'
+        && data.maxVehicles is number && data.maxVehicles >= 1 && data.maxVehicles <= 100000
+        && data.maxFreightsPerMonth is number && data.maxFreightsPerMonth >= 1 && data.maxFreightsPerMonth <= 1000000
+        && data.features is list && data.features.size() >= 1 && data.features.size() <= 12 && data.features[0] is string && data.features[0].size() <= 120
+        && (!('mpPreapprovalPlanId' in data) || (data.mpPreapprovalPlanId is string && data.mpPreapprovalPlanId.size() <= 128))
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'tenantId', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'phone', 'role', 'tenantId', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
+        && data.role in ['SUPER_ADMIN', 'PLATFORM_ADMIN', 'COMPANY_OWNER', 'COMPANY_ADMIN', 'EMPLOYEE']
+        && data.tenantId is string && data.tenantId.size() <= 128
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSuperadminMarker(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPlatformAdmin(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'permissions', 'active', 'invitedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'permissions', 'active', 'invitedByUid', 'inviteId', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100
+        && isValidPlatformPermissions(data.permissions)
+        && data.active is bool
+        && isValidId(data.invitedByUid)
+        && (!('inviteId' in data) || (data.inviteId is string && data.inviteId.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformInvite(data) {
+      return data.keys().hasAll(['email', 'displayName', 'permissions', 'status', 'invitedByUid', 'invitedByEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'displayName', 'permissions', 'status', 'invitedByUid', 'invitedByEmail', 'createdAt', 'updatedAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100
+        && isValidPlatformPermissions(data.permissions)
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isValidId(data.invitedByUid)
+        && data.invitedByEmail is string && data.invitedByEmail.size() >= 3 && data.invitedByEmail.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTenant(data) {
+      return data.keys().hasAll(['id', 'ownerUid', 'ownerEmail', 'companyName', 'planId', 'status', 'trialStartAt', 'trialEndAt', 'trialEndsAt', 'currentPeriodEnd', 'accessExpiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'ownerEmail', 'companyName', 'cnpj', 'phone', 'city', 'state', 'planId', 'status', 'trialStartAt', 'trialEndAt', 'trialEndsAt', 'currentPeriodEnd', 'accessExpiresAt', 'blockedReason', 'mpPreapprovalId', 'mpStatus', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerUid)
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 160
+        && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
+        && (!('cnpj' in data) || (data.cnpj is string && data.cnpj.size() <= 24))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
+        && (!('city' in data) || (data.city is string && data.city.size() <= 80))
+        && (!('state' in data) || (data.state is string && data.state.size() <= 4))
+        && data.planId in ['basico', 'profissional']
+        && data.status in ['trial', 'active', 'past_due', 'blocked', 'cancelled']
+        && data.trialStartAt is timestamp
+        && data.trialEndAt is timestamp
+        && data.trialEndsAt is string && data.trialEndsAt.size() <= 32
+        && data.currentPeriodEnd is string && data.currentPeriodEnd.size() <= 32
+        && data.accessExpiresAt is timestamp
+        && (!('blockedReason' in data) || (data.blockedReason is string && data.blockedReason.size() <= 240))
+        && (!('mpPreapprovalId' in data) || (data.mpPreapprovalId is string && data.mpPreapprovalId.size() <= 128))
+        && (!('mpStatus' in data) || (data.mpStatus is string && data.mpStatus.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTenantMember(data) {
+      return data.keys().hasAll(['uid', 'tenantId', 'email', 'displayName', 'role', 'permissions', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'tenantId', 'email', 'displayName', 'role', 'permissions', 'active', 'inviteId', 'invitedByUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isValidId(data.tenantId)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100
+        && data.role in ['COMPANY_OWNER', 'COMPANY_ADMIN', 'EMPLOYEE']
+        && isValidCompanyPermissions(data.permissions)
+        && data.active is bool
+        && (!('inviteId' in data) || (data.inviteId is string && data.inviteId.size() <= 128))
+        && (!('invitedByUid' in data) || (data.invitedByUid is string && data.invitedByUid.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompanyInvite(data) {
+      return data.keys().hasAll(['tenantId', 'companyName', 'email', 'displayName', 'role', 'permissions', 'status', 'invitedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'companyName', 'email', 'displayName', 'role', 'permissions', 'status', 'invitedByUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.tenantId)
+        && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100
+        && data.role in ['COMPANY_ADMIN', 'EMPLOYEE']
+        && isValidCompanyPermissions(data.permissions)
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isValidId(data.invitedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClient(data) {
+      return data.keys().hasAll(['tenantId', 'ownerUid', 'name', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerUid', 'name', 'document', 'phone', 'email', 'city', 'state', 'address', 'notes', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.tenantId)
+        && isValidId(data.ownerUid)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && (!('document' in data) || (data.document is string && data.document.size() <= 24))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('city' in data) || (data.city is string && data.city.size() <= 80))
+        && (!('state' in data) || (data.state is string && data.state.size() <= 4))
+        && (!('address' in data) || (data.address is string && data.address.size() <= 200))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVehicle(data) {
+      return data.keys().hasAll(['tenantId', 'ownerUid', 'plate', 'model', 'type', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerUid', 'plate', 'model', 'brand', 'year', 'type', 'driverName', 'driverPhone', 'capacityKg', 'status', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.tenantId)
+        && isValidId(data.ownerUid)
+        && data.plate is string && data.plate.size() >= 5 && data.plate.size() <= 16
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 80
+        && (!('brand' in data) || (data.brand is string && data.brand.size() <= 60))
+        && (!('year' in data) || (data.year is number && data.year >= 1950 && data.year <= 2100))
+        && data.type in ['Truck', 'Carreta', 'Bitrem', 'VUC', 'Toco', 'Utilitário']
+        && (!('driverName' in data) || (data.driverName is string && data.driverName.size() <= 100))
+        && (!('driverPhone' in data) || (data.driverPhone is string && data.driverPhone.size() <= 32))
+        && (!('capacityKg' in data) || (data.capacityKg is number && data.capacityKg >= 0 && data.capacityKg <= 500000))
+        && data.status in ['available', 'in_transit', 'maintenance']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFreight(data) {
+      return data.keys().hasAll(['tenantId', 'ownerUid', 'code', 'clientName', 'origin', 'destination', 'freightValue', 'totalExpenses', 'netProfit', 'paymentMethod', 'paymentStatus', 'status', 'departureDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerUid', 'code', 'clientId', 'clientName', 'vehicleId', 'vehiclePlate', 'driverName', 'origin', 'destination', 'distanceKm', 'cargoDescription', 'weightKg', 'freightValue', 'totalExpenses', 'netProfit', 'paymentMethod', 'paymentStatus', 'status', 'departureDate', 'deliveryDate', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.tenantId)
+        && isValidId(data.ownerUid)
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 32
+        && (!('clientId' in data) || (data.clientId is string && data.clientId.size() <= 128))
+        && data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 120
+        && (!('vehicleId' in data) || (data.vehicleId is string && data.vehicleId.size() <= 128))
+        && (!('vehiclePlate' in data) || (data.vehiclePlate is string && data.vehiclePlate.size() <= 16))
+        && (!('driverName' in data) || (data.driverName is string && data.driverName.size() <= 100))
+        && data.origin is string && data.origin.size() >= 2 && data.origin.size() <= 120
+        && data.destination is string && data.destination.size() >= 2 && data.destination.size() <= 120
+        && (!('distanceKm' in data) || (data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 100000))
+        && (!('cargoDescription' in data) || (data.cargoDescription is string && data.cargoDescription.size() <= 200))
+        && (!('weightKg' in data) || (data.weightKg is number && data.weightKg >= 0 && data.weightKg <= 1000000))
+        && data.freightValue is number && data.freightValue >= 0 && data.freightValue <= 100000000
+        && data.totalExpenses is number && data.totalExpenses >= 0 && data.totalExpenses <= 100000000
+        && data.netProfit is number && data.netProfit >= -100000000 && data.netProfit <= 100000000
+        && isValidPaymentMethod(data.paymentMethod)
+        && data.paymentStatus in ['pending', 'partial', 'paid']
+        && data.status in ['scheduled', 'in_transit', 'delivered', 'cancelled']
+        && data.departureDate is string && data.departureDate.size() <= 32
+        && (!('deliveryDate' in data) || (data.deliveryDate is string && data.deliveryDate.size() <= 32))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 600))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFreightExpense(data) {
+      return data.keys().hasAll(['tenantId', 'ownerUid', 'freightId', 'freightCode', 'category', 'description', 'amount', 'date', 'paymentMethod', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerUid', 'freightId', 'freightCode', 'category', 'description', 'amount', 'date', 'paymentMethod', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.tenantId)
+        && isValidId(data.ownerUid)
+        && isValidId(data.freightId)
+        && data.freightCode is string && data.freightCode.size() >= 1 && data.freightCode.size() <= 32
+        && data.category in ['combustivel', 'pedagio', 'manutencao', 'diaria_motorista', 'alimentacao', 'outros']
+        && data.description is string && data.description.size() >= 2 && data.description.size() <= 160
+        && data.amount is number && data.amount > 0 && data.amount <= 10000000
+        && data.date is string && data.date.size() <= 32
+        && isValidPaymentMethod(data.paymentMethod)
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQuote(data) {
+      return data.keys().hasAll(['tenantId', 'ownerUid', 'code', 'clientName', 'origin', 'destination', 'freightPrice', 'paymentMethod', 'validUntil', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerUid', 'code', 'clientId', 'clientName', 'clientPhone', 'origin', 'destination', 'distanceKm', 'cargoDescription', 'weightKg', 'estimatedCost', 'freightPrice', 'paymentMethod', 'validUntil', 'status', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.tenantId)
+        && isValidId(data.ownerUid)
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 32
+        && (!('clientId' in data) || (data.clientId is string && data.clientId.size() <= 128))
+        && data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 120
+        && (!('clientPhone' in data) || (data.clientPhone is string && data.clientPhone.size() <= 32))
+        && data.origin is string && data.origin.size() >= 2 && data.origin.size() <= 120
+        && data.destination is string && data.destination.size() >= 2 && data.destination.size() <= 120
+        && (!('distanceKm' in data) || (data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 100000))
+        && (!('cargoDescription' in data) || (data.cargoDescription is string && data.cargoDescription.size() <= 200))
+        && (!('weightKg' in data) || (data.weightKg is number && data.weightKg >= 0 && data.weightKg <= 1000000))
+        && (!('estimatedCost' in data) || (data.estimatedCost is number && data.estimatedCost >= 0 && data.estimatedCost <= 100000000))
+        && data.freightPrice is number && data.freightPrice >= 0 && data.freightPrice <= 100000000
+        && isValidPaymentMethod(data.paymentMethod)
+        && data.validUntil is string && data.validUntil.size() <= 32
+        && data.status in ['draft', 'sent', 'approved', 'rejected', 'converted']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 600))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRevenue(data) {
+      return data.keys().hasAll(['tenantId', 'ownerUid', 'description', 'amount', 'date', 'paymentMethod', 'category', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerUid', 'description', 'clientId', 'clientName', 'freightId', 'amount', 'date', 'paymentMethod', 'category', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.tenantId)
+        && isValidId(data.ownerUid)
+        && data.description is string && data.description.size() >= 2 && data.description.size() <= 160
+        && (!('clientId' in data) || (data.clientId is string && data.clientId.size() <= 128))
+        && (!('clientName' in data) || (data.clientName is string && data.clientName.size() <= 120))
+        && (!('freightId' in data) || (data.freightId is string && data.freightId.size() <= 128))
+        && data.amount is number && data.amount > 0 && data.amount <= 100000000
+        && data.date is string && data.date.size() <= 32
+        && isValidPaymentMethod(data.paymentMethod)
+        && data.category in ['frete', 'servico_extra', 'outros']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGeneralExpense(data) {
+      return data.keys().hasAll(['tenantId', 'ownerUid', 'description', 'category', 'amount', 'date', 'paymentMethod', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerUid', 'description', 'category', 'amount', 'date', 'paymentMethod', 'status', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.tenantId)
+        && isValidId(data.ownerUid)
+        && data.description is string && data.description.size() >= 2 && data.description.size() <= 160
+        && data.category in ['aluguel', 'salarios', 'impostos', 'seguro', 'manutencao_frota', 'administrativo', 'outros']
+        && data.amount is number && data.amount > 0 && data.amount <= 100000000
+        && data.date is string && data.date.size() <= 32
+        && isValidPaymentMethod(data.paymentMethod)
+        && data.status in ['paid', 'pending']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReceivable(data) {
+      return data.keys().hasAll(['tenantId', 'ownerUid', 'description', 'clientName', 'amount', 'dueDate', 'paymentMethod', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerUid', 'description', 'clientId', 'clientName', 'freightId', 'freightCode', 'amount', 'dueDate', 'paidDate', 'paymentMethod', 'status', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.tenantId)
+        && isValidId(data.ownerUid)
+        && data.description is string && data.description.size() >= 2 && data.description.size() <= 160
+        && (!('clientId' in data) || (data.clientId is string && data.clientId.size() <= 128))
+        && data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 120
+        && (!('freightId' in data) || (data.freightId is string && data.freightId.size() <= 128))
+        && (!('freightCode' in data) || (data.freightCode is string && data.freightCode.size() <= 32))
+        && data.amount is number && data.amount > 0 && data.amount <= 100000000
+        && data.dueDate is string && data.dueDate.size() <= 32
+        && (!('paidDate' in data) || (data.paidDate is string && data.paidDate.size() <= 32))
+        && isValidPaymentMethod(data.paymentMethod)
+        && data.status in ['pending', 'paid', 'overdue']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSubscriptionInvoice(data) {
+      return data.keys().hasAll(['tenantId', 'ownerUid', 'companyName', 'planId', 'amount', 'referenceMonth', 'dueDate', 'paymentMethod', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerUid', 'companyName', 'planId', 'amount', 'referenceMonth', 'dueDate', 'paidAt', 'paymentMethod', 'status', 'mpPaymentId', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.tenantId)
+        && isValidId(data.ownerUid)
+        && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
+        && data.planId in ['basico', 'profissional']
+        && data.amount is number && data.amount > 0 && data.amount <= 100000
+        && data.referenceMonth is string && data.referenceMonth.size() <= 16
+        && data.dueDate is string && data.dueDate.size() <= 32
+        && (!('paidAt' in data) || (data.paidAt is string && data.paidAt.size() <= 32))
+        && data.paymentMethod in ['pix', 'dinheiro', 'cartao', 'transferencia', 'mercadopago']
+        && data.status in ['pending', 'paid', 'overdue', 'cancelled']
+        && (!('mpPaymentId' in data) || (data.mpPaymentId is string && data.mpPaymentId.size() <= 128))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSupportTicket(data) {
+      return data.keys().hasAll(['tenantId', 'ownerUid', 'companyName', 'userEmail', 'subject', 'message', 'priority', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerUid', 'companyName', 'userEmail', 'subject', 'message', 'priority', 'status', 'adminReply', 'createdAt', 'updatedAt'])
+        && isValidId(data.tenantId)
+        && isValidId(data.ownerUid)
+        && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
+        && data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 160
+        && data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 140
+        && data.message is string && data.message.size() >= 5 && data.message.size() <= 1500
+        && data.priority in ['normal', 'urgent']
+        && data.status in ['open', 'in_progress', 'resolved']
+        && (!('adminReply' in data) || (data.adminReply is string && data.adminReply.size() <= 1500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Plans: Configurable ONLY by SUPER_ADMIN (or PLATFORM_ADMIN with managePlans)
+    match /plans/{planId} {
+      allow get: if isVerifiedUser() && planId in ['basico', 'profissional'];
+      allow list: if isVerifiedUser() && (existing().active == true || isSuperAdminEmail() || isPlatformAdmin());
+      allow create, update: if (isSuperAdmin() || hasPlatformPerm('managePlans'))
+        && planId in ['basico', 'profissional']
+        && isValidPlan(incoming())
+        && incoming().id == planId
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Protected SUPER_ADMIN Registry (never publicly writable)
+    match /superadmins/{userId} {
+      allow get: if isOwner(userId) || isSuperAdminEmail();
+      allow list: if isSuperAdminEmail();
+      allow create, update: if isSuperAdminEmail()
+        && isValidId(userId)
+        && isValidSuperadminMarker(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time;
+      allow delete: if false;
+    }
+
+    // Platform Admins: Invited ONLY by SUPER_ADMIN, configurable permissions, NO access to tenant private financials
+    match /platformAdmins/{userId} {
+      allow get: if isSuperAdmin() || isOwner(userId);
+      allow list: if isSuperAdminEmail() || existing().uid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidPlatformAdmin(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() || (
+            userId == request.auth.uid
+            && incoming().email == request.auth.token.email
+            && incoming().inviteId is string
+            && isValidId(incoming().inviteId)
+            && exists(/databases/$(database)/documents/platformInvites/$(incoming().inviteId))
+            && get(/databases/$(database)/documents/platformInvites/$(incoming().inviteId)).data.status == 'pending'
+            && get(/databases/$(database)/documents/platformInvites/$(incoming().inviteId)).data.email == request.auth.token.email
+            && incoming().permissions == get(/databases/$(database)/documents/platformInvites/$(incoming().inviteId)).data.permissions
+            && incoming().active == true
+          )
+        );
+      allow update: if isSuperAdmin()
+        && isValidId(userId)
+        && isValidPlatformAdmin(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isSuperAdmin();
+    }
+
+    // Platform Invites: Created & revoked ONLY by SUPER_ADMIN; invited user can accept once
+    match /platformInvites/{inviteId} {
+      allow get: if isSuperAdmin() || (isVerifiedUser() && resource != null && existing().email == request.auth.token.email);
+      allow list: if isVerifiedUser() && (isSuperAdminEmail() || existing().email == request.auth.token.email);
+      allow create: if isSuperAdmin()
+        && isValidId(inviteId)
+        && isValidPlatformInvite(incoming())
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(inviteId)
+        && isValidPlatformInvite(incoming())
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() || (
+            existing().status == 'pending'
+            && existing().email == request.auth.token.email
+            && incoming().status == 'accepted'
+            && incoming().permissions == existing().permissions
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isSuperAdmin();
+    }
+
+    // Company Invites: Managed by COMPANY_OWNER / team-authorized COMPANY_ADMIN; accepted once by invited employee/admin
+    match /companyInvites/{inviteId} {
+      allow get: if isSuperAdmin()
+        || (isVerifiedUser() && resource != null && existing().email == request.auth.token.email)
+        || (isVerifiedUser() && resource != null && hasTenantModulePerm(existing().tenantId, 'team'));
+      allow list: if isVerifiedUser()
+        && (
+          isSuperAdminEmail()
+          || existing().email == request.auth.token.email
+          || hasTenantModulePerm(existing().tenantId, 'team')
+        );
+      allow create: if isVerifiedUser()
+        && isValidId(inviteId)
+        && isValidCompanyInvite(incoming())
+        && isTenantOperational(incoming().tenantId)
+        && hasTenantModulePerm(incoming().tenantId, 'team')
+        && incoming().status == 'pending'
+        && incoming().invitedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(inviteId)
+        && isValidCompanyInvite(incoming())
+        && incoming().tenantId == existing().tenantId
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || (
+            hasTenantModulePerm(existing().tenantId, 'team')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'permissions', 'role', 'updatedAt'])
+          )
+          || (
+            existing().status == 'pending'
+            && existing().email == request.auth.token.email
+            && incoming().status == 'accepted'
+            && incoming().role == existing().role
+            && incoming().permissions == existing().permissions
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isSuperAdmin() || (isVerifiedUser() && hasTenantModulePerm(existing().tenantId, 'team'));
+    }
+
+    // User Profiles: PII isolated, role & tenantId strictly protected against escalation
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isSuperAdmin() || hasPlatformPerm('manageTenants');
+      allow list: if isSuperAdminEmail() || isPlatformAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdminEmail() || (
+            userId == request.auth.uid
+            && incoming().uid == request.auth.uid
+            && incoming().active == true
+            && incoming().role != 'SUPER_ADMIN'
+            && (
+              (incoming().role == 'COMPANY_OWNER' && isTenantOwner(incoming().tenantId))
+              || (incoming().role in ['COMPANY_ADMIN', 'EMPLOYEE'] && isActiveTenantMember(incoming().tenantId))
+              || (incoming().role == 'PLATFORM_ADMIN' && exists(/databases/$(database)/documents/platformAdmins/$(request.auth.uid)))
+            )
+          )
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() || (
+            isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().tenantId == existing().tenantId
+            && incoming().active == existing().active
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'updatedAt'])
+          )
+        );
+      allow delete: if isSuperAdmin();
+    }
+
+    // Tenants: Isolated carrier companies with server-clock 7-day trial validation
+    match /tenants/{tenantId} {
+      allow get: if isSuperAdmin()
+        || hasPlatformPerm('manageTenants')
+        || hasPlatformPerm('manageBilling')
+        || (isVerifiedUser() && resource != null && existing().ownerUid == request.auth.uid)
+        || (
+          isVerifiedUser()
+          && resource == null
+          && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.tenantId == tenantId
+        )
+        || isActiveTenantMember(tenantId);
+      allow list: if isVerifiedUser()
+        && (
+          isSuperAdminEmail()
+          || isPlatformAdmin()
+          || existing().ownerUid == request.auth.uid
+        );
+      allow create: if isVerifiedUser()
+        && isValidId(tenantId)
+        && isValidTenant(incoming())
+        && incoming().id == tenantId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() || (
+            incoming().ownerUid == request.auth.uid
+            && incoming().status == 'trial'
+            && incoming().trialStartAt == request.time
+            && incoming().trialEndAt >= request.time + duration.value(6, 'd')
+            && incoming().trialEndAt <= request.time + duration.value(7, 'd') + duration.value(1, 'h')
+            && incoming().accessExpiresAt <= request.time + duration.value(7, 'd') + duration.value(1, 'h')
+            && (!('blockedReason' in incoming()) || incoming().blockedReason == '')
+          )
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(tenantId)
+        && isValidTenant(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || hasPlatformPerm('manageTenants')
+          || hasPlatformPerm('manageBilling')
+          || (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'cnpj', 'phone', 'city', 'state', 'updatedAt'])
+          )
+        );
+      allow delete: if isSuperAdmin();
+
+      // --- Company Members (Granular RBAC inside a Tenant) ---
+      match /members/{memberUid} {
+        allow get: if isSuperAdmin()
+          || (isVerifiedUser() && request.auth.uid == memberUid)
+          || hasTenantModulePerm(tenantId, 'team');
+        allow list: if isVerifiedUser()
+          && existing().tenantId == tenantId
+          && (isSuperAdminEmail() || hasTenantModulePerm(tenantId, 'team'));
+        allow create: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(memberUid)
+          && isValidTenantMember(incoming())
+          && incoming().tenantId == tenantId
+          && incoming().uid == memberUid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            isSuperAdmin()
+            || (
+              isTenantOwner(tenantId)
+              && incoming().role == 'COMPANY_OWNER'
+              && memberUid == request.auth.uid
+              && incoming().active == true
+            )
+            || (
+              memberUid == request.auth.uid
+              && incoming().email == request.auth.token.email
+              && incoming().role in ['COMPANY_ADMIN', 'EMPLOYEE']
+              && incoming().active == true
+              && ('inviteId' in incoming())
+              && isValidId(incoming().inviteId)
+              && exists(/databases/$(database)/documents/companyInvites/$(incoming().inviteId))
+              && get(/databases/$(database)/documents/companyInvites/$(incoming().inviteId)).data.status == 'pending'
+              && get(/databases/$(database)/documents/companyInvites/$(incoming().inviteId)).data.tenantId == tenantId
+              && get(/databases/$(database)/documents/companyInvites/$(incoming().inviteId)).data.email == request.auth.token.email
+              && incoming().role == get(/databases/$(database)/documents/companyInvites/$(incoming().inviteId)).data.role
+              && incoming().permissions == get(/databases/$(database)/documents/companyInvites/$(incoming().inviteId)).data.permissions
+            )
+          );
+        allow update: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(memberUid)
+          && isValidTenantMember(incoming())
+          && incoming().tenantId == existing().tenantId
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isSuperAdmin() || (
+              isTenantOperational(tenantId)
+              && hasTenantModulePerm(tenantId, 'team')
+              && existing().role != 'COMPANY_OWNER'
+              && incoming().role in ['COMPANY_ADMIN', 'EMPLOYEE']
+              && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'permissions', 'active', 'displayName', 'updatedAt'])
+            )
+          );
+        allow delete: if isSuperAdmin()
+          || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'team') && existing().role != 'COMPANY_OWNER');
+      }
+
+      // --- Tenant Operational & Financial Subcollections (STRICTLY ISOLATED, PLATFORM_ADMIN DENIED) ---
+
+      match /clients/{clientId} {
+        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'clients'));
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'clients')));
+        allow create: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(clientId)
+          && isValidClient(incoming())
+          && incoming().tenantId == tenantId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'clients')));
+        allow update: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(clientId)
+          && isValidClient(incoming())
+          && incoming().tenantId == existing().tenantId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (
+            isTenantOperational(tenantId)
+            && hasTenantModulePerm(tenantId, 'clients')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'document', 'phone', 'email', 'city', 'state', 'address', 'notes', 'active', 'updatedAt'])
+          ));
+        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'clients'));
+      }
+
+      match /vehicles/{vehicleId} {
+        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'vehicles'));
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'vehicles')));
+        allow create: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(vehicleId)
+          && isValidVehicle(incoming())
+          && incoming().tenantId == tenantId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'vehicles')));
+        allow update: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(vehicleId)
+          && isValidVehicle(incoming())
+          && incoming().tenantId == existing().tenantId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (
+            isTenantOperational(tenantId)
+            && hasTenantModulePerm(tenantId, 'vehicles')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['plate', 'model', 'brand', 'year', 'type', 'driverName', 'driverPhone', 'capacityKg', 'status', 'notes', 'updatedAt'])
+          ));
+        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'vehicles'));
+      }
+
+      match /freights/{freightId} {
+        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights'));
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights')));
+        allow create: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(freightId)
+          && isValidFreight(incoming())
+          && incoming().tenantId == tenantId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights')));
+        allow update: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(freightId)
+          && isValidFreight(incoming())
+          && incoming().tenantId == existing().tenantId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (
+            existing().status != 'cancelled'
+            && isTenantOperational(tenantId)
+            && hasTenantModulePerm(tenantId, 'freights')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'clientId', 'clientName', 'vehicleId', 'vehiclePlate', 'driverName', 'origin', 'destination', 'distanceKm', 'cargoDescription', 'weightKg', 'freightValue', 'totalExpenses', 'netProfit', 'paymentMethod', 'paymentStatus', 'status', 'departureDate', 'deliveryDate', 'notes', 'updatedAt'])
+          ));
+        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights'));
+      }
+
+      match /freightExpenses/{expenseId} {
+        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights'));
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights')));
+        allow create: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(expenseId)
+          && isValidFreightExpense(incoming())
+          && incoming().tenantId == tenantId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/tenants/$(tenantId)/freights/$(incoming().freightId))
+          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights')));
+        allow update: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(expenseId)
+          && isValidFreightExpense(incoming())
+          && incoming().tenantId == existing().tenantId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().freightId == existing().freightId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (
+            isTenantOperational(tenantId)
+            && hasTenantModulePerm(tenantId, 'freights')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['freightCode', 'category', 'description', 'amount', 'date', 'paymentMethod', 'notes', 'updatedAt'])
+          ));
+        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights'));
+      }
+
+      match /quotes/{quoteId} {
+        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes'));
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes')));
+        allow create: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(quoteId)
+          && isValidQuote(incoming())
+          && incoming().tenantId == tenantId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes')));
+        allow update: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(quoteId)
+          && isValidQuote(incoming())
+          && incoming().tenantId == existing().tenantId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (
+            isTenantOperational(tenantId)
+            && hasTenantModulePerm(tenantId, 'quotes')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'clientId', 'clientName', 'clientPhone', 'origin', 'destination', 'distanceKm', 'cargoDescription', 'weightKg', 'estimatedCost', 'freightPrice', 'paymentMethod', 'validUntil', 'status', 'notes', 'updatedAt'])
+          ));
+        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes'));
+      }
+
+      match /revenues/{revenueId} {
+        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+        allow create: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(revenueId)
+          && isValidRevenue(incoming())
+          && incoming().tenantId == tenantId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+        allow update: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(revenueId)
+          && isValidRevenue(incoming())
+          && incoming().tenantId == existing().tenantId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (
+            isTenantOperational(tenantId)
+            && hasTenantModulePerm(tenantId, 'financial')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'clientId', 'clientName', 'freightId', 'amount', 'date', 'paymentMethod', 'category', 'notes', 'updatedAt'])
+          ));
+        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
+      }
+
+      match /generalExpenses/{expenseId} {
+        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+        allow create: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(expenseId)
+          && isValidGeneralExpense(incoming())
+          && incoming().tenantId == tenantId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+        allow update: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(expenseId)
+          && isValidGeneralExpense(incoming())
+          && incoming().tenantId == existing().tenantId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (
+            isTenantOperational(tenantId)
+            && hasTenantModulePerm(tenantId, 'financial')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'category', 'amount', 'date', 'paymentMethod', 'status', 'notes', 'updatedAt'])
+          ));
+        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
+      }
+
+      match /receivables/{receivableId} {
+        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+        allow create: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(receivableId)
+          && isValidReceivable(incoming())
+          && incoming().tenantId == tenantId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+        allow update: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(receivableId)
+          && isValidReceivable(incoming())
+          && incoming().tenantId == existing().tenantId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isSuperAdmin() || (
+            isTenantOperational(tenantId)
+            && hasTenantModulePerm(tenantId, 'financial')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'clientId', 'clientName', 'freightId', 'freightCode', 'amount', 'dueDate', 'paidDate', 'paymentMethod', 'status', 'notes', 'updatedAt'])
+          ));
+        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
+      }
+    }
+
+    // Subscription Invoices: Readable by owner/billing-permitted member or platform admins with manageBilling
+    match /subscriptionInvoices/{invoiceId} {
+      allow get: if isSuperAdmin()
+        || hasPlatformPerm('manageBilling')
+        || (isVerifiedUser() && resource != null && existing().ownerUid == request.auth.uid)
+        || (isVerifiedUser() && resource != null && hasTenantModulePerm(existing().tenantId, 'billing'));
+      allow list: if isVerifiedUser()
+        && (isSuperAdminEmail() || isPlatformAdmin() || existing().ownerUid == request.auth.uid || hasTenantModulePerm(existing().tenantId, 'billing'));
+      allow create: if (isSuperAdmin() || hasPlatformPerm('manageBilling'))
+        && isValidId(invoiceId)
+        && isValidSubscriptionInvoice(incoming())
+        && exists(/databases/$(database)/documents/tenants/$(incoming().tenantId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if (isSuperAdmin() || hasPlatformPerm('manageBilling'))
+        && isValidId(invoiceId)
+        && isValidSubscriptionInvoice(incoming())
+        && incoming().tenantId == existing().tenantId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isSuperAdmin();
+    }
+
+    // Support Tickets: Accessible even when subscription is expired/blocked
+    match /supportTickets/{ticketId} {
+      allow get: if isSuperAdmin()
+        || hasPlatformPerm('manageSupport')
+        || (isVerifiedUser() && resource != null && existing().ownerUid == request.auth.uid)
+        || (isVerifiedUser() && resource != null && hasTenantModulePerm(existing().tenantId, 'billing'));
+      allow list: if isVerifiedUser()
+        && (isSuperAdminEmail() || isPlatformAdmin() || existing().ownerUid == request.auth.uid || hasTenantModulePerm(existing().tenantId, 'billing'));
+      allow create: if isVerifiedUser()
+        && isValidId(ticketId)
+        && isValidSupportTicket(incoming())
+        && (isTenantOwner(incoming().tenantId) || hasTenantModulePerm(incoming().tenantId, 'billing'))
+        && incoming().status == 'open'
+        && (!('adminReply' in incoming()) || incoming().adminReply == '')
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if (isSuperAdmin() || hasPlatformPerm('manageSupport'))
+        && isValidId(ticketId)
+        && isValidSupportTicket(incoming())
+        && incoming().tenantId == existing().tenantId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isSuperAdmin();
+    }
+  }
+}
