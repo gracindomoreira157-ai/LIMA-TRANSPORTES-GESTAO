@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import {
   GoogleAuthProvider,
   createUserWithEmailAndPassword,
@@ -21,8 +21,8 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
-  writeBatch,
 } from 'firebase/firestore';
 import {
   OperationType,
@@ -36,6 +36,7 @@ import {
   canAccessPlatformConsole,
   computeServerTrialWindow,
   evaluateTenantSubscription,
+  isSignupRoutePath,
 } from '../lib/rbac';
 import type {
   CompanyInvite,
@@ -122,6 +123,10 @@ interface AuthContextValue {
   authLoading: boolean;
   profileLoading: boolean;
   tenantLoading: boolean;
+  invitesLoaded: boolean;
+  autoProvisioning: boolean;
+  autoProvisionError: string | null;
+  retryAutoProvision: () => void;
   needsOnboarding: boolean;
   isSuperAdmin: boolean;
   isPlatformConsoleUser: boolean;
@@ -200,18 +205,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [authLoading, setAuthLoading] = useState(true);
   const [profileLoading, setProfileLoading] = useState(false);
   const [tenantLoading, setTenantLoading] = useState(false);
+  const [invitesLoaded, setInvitesLoaded] = useState(false);
+  const [autoProvisioning, setAutoProvisioning] = useState(false);
+  const [autoProvisionError, setAutoProvisionError] = useState<string | null>(null);
+  const [autoProvisionRetryTick, setAutoProvisionRetryTick] = useState(0);
+  const autoProvisionAttemptedUidRef = useRef<string | null>(null);
   const [needsOnboarding, setNeedsOnboarding] = useState(false);
   const [isSuperAdminMarker, setIsSuperAdminMarker] = useState(false);
   const [verificationTick, setVerificationTick] = useState(0);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const clearAuthError = useCallback(() => setAuthError(null), []);
+  const retryAutoProvision = useCallback(() => {
+    autoProvisionAttemptedUidRef.current = null;
+    setAutoProvisionError(null);
+    setAutoProvisionRetryTick((t) => t + 1);
+  }, []);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
       if (user && user.emailVerified) {
         setProfileLoading(true);
+        setInvitesLoaded(false);
       } else {
         setUserProfile(null);
         setPlatformAdminDoc(null);
@@ -223,6 +239,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setIsSuperAdminMarker(false);
         setProfileLoading(false);
         setTenantLoading(false);
+        setInvitesLoaded(false);
+        setAutoProvisioning(false);
+        setAutoProvisionError(null);
+        autoProvisionAttemptedUidRef.current = null;
       }
       setAuthLoading(false);
     });
@@ -392,6 +412,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       // Pending invites matching verified user's email
       if (userEmail) {
+        let platDone = false;
+        let compDone = false;
+        const markInvitesReady = () => {
+          if (!cancelled && platDone && compDone) {
+            setInvitesLoaded(true);
+          }
+        };
+
         unsubs.push(
           onSnapshot(
             query(collection(db, 'platformInvites'), where('email', '==', userEmail)),
@@ -401,9 +429,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 .map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformInvite, 'id'>) }))
                 .filter((inv) => inv.status === 'pending');
               setPendingPlatformInvites(rows);
+              platDone = true;
+              markInvitesReady();
             },
             () => {
-              if (!cancelled) setPendingPlatformInvites([]);
+              if (!cancelled) {
+                setPendingPlatformInvites([]);
+                platDone = true;
+                markInvitesReady();
+              }
             }
           )
         );
@@ -417,12 +451,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 .map((d) => ({ id: d.id, ...(d.data() as Omit<CompanyInvite, 'id'>) }))
                 .filter((inv) => inv.status === 'pending');
               setPendingCompanyInvites(rows);
+              compDone = true;
+              markInvitesReady();
             },
             () => {
-              if (!cancelled) setPendingCompanyInvites([]);
+              if (!cancelled) {
+                setPendingCompanyInvites([]);
+                compDone = true;
+                markInvitesReady();
+              }
             }
           )
         );
+      } else {
+        setInvitesLoaded(true);
       }
     })();
 
@@ -649,64 +691,90 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       serverCreated = regData.mode === 'admin_sdk';
 
       if (!serverCreated) {
-        // Starter Tier: execute rules-enforced batch where firestore.rules independently verifies
-        // trialStartAt == request.time, trialEndAt <= request.time + 7d1h, and role == COMPANY_OWNER.
+        // Starter Tier: execute sequential rules-enforced writes so exists(/tenants/{tid})
+        // and exists(/tenants/{tid}/members/{uid}) pass Firestore rules verification.
         const trialEndTs = Timestamp.fromMillis(serverTrial.trialEndMs);
-        const batch = writeBatch(db);
         const userEmail = (user.email || '').trim().toLowerCase();
-        const displayName = (user.displayName || params.companyName).trim().slice(0, 100);
+        const rawDisplay = (user.displayName || params.companyName || 'Proprietário').trim();
+        const displayName = (rawDisplay.length >= 2 ? rawDisplay : 'Proprietário').slice(0, 100);
 
-        batch.set(doc(db, 'tenants', tenantId), {
-          id: tenantId,
-          ownerUid: user.uid,
-          ownerEmail: userEmail,
-          companyName: params.companyName.trim().slice(0, 120),
-          cnpj: (params.cnpj || '').trim().slice(0, 24),
-          phone: (params.phone || '').trim().slice(0, 32),
-          city: (params.city || '').trim().slice(0, 80),
-          state: (params.state || '').trim().toUpperCase().slice(0, 4),
-          planId: params.planId,
-          status: 'trial',
-          trialStartAt: serverTimestamp(),
-          trialEndAt: trialEndTs,
-          trialEndsAt: serverTrial.trialEndsAtISO,
-          currentPeriodEnd: serverTrial.trialEndsAtISO,
-          accessExpiresAt: trialEndTs,
-          blockedReason: '',
-          mpPreapprovalId: '',
-          mpStatus: '',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        const tenantRef = doc(db, 'tenants', tenantId);
+        const memberRef = doc(db, 'tenants', tenantId, 'members', user.uid);
+        const userRef = doc(db, 'users', user.uid);
 
-        batch.set(doc(db, 'tenants', tenantId, 'members', user.uid), {
-          uid: user.uid,
-          tenantId,
-          email: userEmail,
-          displayName,
-          role: 'COMPANY_OWNER',
-          permissions: FULL_COMPANY_PERMISSIONS,
-          active: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        let tenantExists = false;
+        try {
+          const existingTenantSnap = await getDoc(tenantRef);
+          tenantExists = existingTenantSnap.exists();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.GET, `tenants/${tenantId}`);
+        }
 
-        batch.set(doc(db, 'users', user.uid), {
-          uid: user.uid,
-          email: userEmail,
-          displayName,
-          phone: (params.phone || '').trim().slice(0, 32),
-          role: 'COMPANY_OWNER',
-          tenantId,
-          active: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        if (!tenantExists) {
+          try {
+            await setDoc(tenantRef, {
+              id: tenantId,
+              ownerUid: user.uid,
+              ownerEmail: userEmail,
+              companyName: params.companyName.trim().slice(0, 120),
+              cnpj: (params.cnpj || '').trim().slice(0, 24),
+              phone: (params.phone || '').trim().slice(0, 32),
+              city: (params.city || '').trim().slice(0, 80),
+              state: (params.state || '').trim().toUpperCase().slice(0, 4),
+              planId: params.planId,
+              status: 'trial',
+              trialStartAt: serverTimestamp(),
+              trialEndAt: trialEndTs,
+              trialEndsAt: serverTrial.trialEndsAtISO,
+              currentPeriodEnd: serverTrial.trialEndsAtISO,
+              accessExpiresAt: trialEndTs,
+              blockedReason: '',
+              mpPreapprovalId: '',
+              mpStatus: '',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } catch (error) {
+            handleFirestoreError(error, OperationType.CREATE, `tenants/${tenantId}`);
+          }
+        }
 
         try {
-          await batch.commit();
+          const existingMemberSnap = await getDoc(memberRef);
+          if (!existingMemberSnap.exists()) {
+            await setDoc(memberRef, {
+              uid: user.uid,
+              tenantId,
+              email: userEmail,
+              displayName,
+              role: 'COMPANY_OWNER',
+              permissions: FULL_COMPANY_PERMISSIONS,
+              active: true,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
         } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, `tenants/${tenantId}`);
+          handleFirestoreError(error, OperationType.WRITE, `tenants/${tenantId}/members/${user.uid}`);
+        }
+
+        try {
+          const existingUserSnap = await getDoc(userRef);
+          if (!existingUserSnap.exists()) {
+            await setDoc(userRef, {
+              uid: user.uid,
+              email: userEmail,
+              displayName,
+              phone: (params.phone || '').trim().slice(0, 32),
+              role: 'COMPANY_OWNER',
+              tenantId,
+              active: true,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
         }
       }
 
@@ -715,6 +783,64 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     []
   );
 
+  // Automatically provision a 7-day trial company on direct login ('/') when the verified user has no tenant and no pending invites
+  useEffect(() => {
+    if (
+      !firebaseUser ||
+      !firebaseUser.emailVerified ||
+      authLoading ||
+      profileLoading ||
+      tenantLoading ||
+      !invitesLoaded ||
+      isPlatformConsoleUser ||
+      tenant ||
+      pendingPlatformInvites.length > 0 ||
+      pendingCompanyInvites.length > 0 ||
+      isSignupRoutePath(window.location.pathname) ||
+      autoProvisionAttemptedUidRef.current === firebaseUser.uid
+    ) {
+      return;
+    }
+
+    autoProvisionAttemptedUidRef.current = firebaseUser.uid;
+    setAutoProvisioning(true);
+    setAutoProvisionError(null);
+
+    const rawName = (
+      firebaseUser.displayName ||
+      firebaseUser.email?.split('@')[0] ||
+      'Minha Transportadora'
+    ).trim();
+    const defaultCompanyName = (rawName.length >= 2 ? rawName : 'Minha Transportadora').slice(0, 120);
+
+    void completeTenantOnboarding({
+      companyName: defaultCompanyName,
+      planId: 'basico',
+    })
+      .catch((err) => {
+        setAutoProvisionError(
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível preparar automaticamente o painel da empresa.'
+        );
+      })
+      .finally(() => {
+        setAutoProvisioning(false);
+      });
+  }, [
+    firebaseUser,
+    authLoading,
+    profileLoading,
+    tenantLoading,
+    invitesLoaded,
+    isPlatformConsoleUser,
+    tenant,
+    pendingPlatformInvites.length,
+    pendingCompanyInvites.length,
+    autoProvisionRetryTick,
+    completeTenantOnboarding,
+  ]);
+
   const acceptPlatformInvite = useCallback(async (invite: PlatformInvite) => {
     const user = auth.currentUser;
     if (!user || !user.emailVerified) {
@@ -722,39 +848,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     const email = (user.email || '').trim().toLowerCase();
     const displayName = (user.displayName || invite.displayName).trim().slice(0, 100);
-    const batch = writeBatch(db);
-
-    batch.set(doc(db, 'platformAdmins', user.uid), {
-      uid: user.uid,
-      email,
-      displayName,
-      permissions: invite.permissions,
-      active: true,
-      invitedByUid: invite.invitedByUid,
-      inviteId: invite.id,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    batch.update(doc(db, 'platformInvites', invite.id), {
-      status: 'accepted',
-      updatedAt: serverTimestamp(),
-    });
-
-    batch.set(doc(db, 'users', user.uid), {
-      uid: user.uid,
-      email,
-      displayName,
-      phone: '',
-      role: 'PLATFORM_ADMIN',
-      tenantId: '',
-      active: true,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
 
     try {
-      await batch.commit();
+      await setDoc(doc(db, 'platformAdmins', user.uid), {
+        uid: user.uid,
+        email,
+        displayName,
+        permissions: invite.permissions,
+        active: true,
+        invitedByUid: invite.invitedByUid,
+        inviteId: invite.id,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await updateDoc(doc(db, 'platformInvites', invite.id), {
+        status: 'accepted',
+        updatedAt: serverTimestamp(),
+      });
+
+      const userRef = doc(db, 'users', user.uid);
+      const userSnap = await getDoc(userRef);
+      if (!userSnap.exists()) {
+        await setDoc(userRef, {
+          uid: user.uid,
+          email,
+          displayName,
+          phone: '',
+          role: 'PLATFORM_ADMIN',
+          tenantId: '',
+          active: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
       setNeedsOnboarding(false);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `platformAdmins/${user.uid}`);
@@ -768,41 +895,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     const email = (user.email || '').trim().toLowerCase();
     const displayName = (user.displayName || invite.displayName).trim().slice(0, 100);
-    const batch = writeBatch(db);
-
-    batch.set(doc(db, 'tenants', invite.tenantId, 'members', user.uid), {
-      uid: user.uid,
-      tenantId: invite.tenantId,
-      email,
-      displayName,
-      role: invite.role,
-      permissions: invite.permissions,
-      active: true,
-      inviteId: invite.id,
-      invitedByUid: invite.invitedByUid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    batch.update(doc(db, 'companyInvites', invite.id), {
-      status: 'accepted',
-      updatedAt: serverTimestamp(),
-    });
-
-    batch.set(doc(db, 'users', user.uid), {
-      uid: user.uid,
-      email,
-      displayName,
-      phone: '',
-      role: invite.role,
-      tenantId: invite.tenantId,
-      active: true,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
 
     try {
-      await batch.commit();
+      await setDoc(doc(db, 'tenants', invite.tenantId, 'members', user.uid), {
+        uid: user.uid,
+        tenantId: invite.tenantId,
+        email,
+        displayName,
+        role: invite.role,
+        permissions: invite.permissions,
+        active: true,
+        inviteId: invite.id,
+        invitedByUid: invite.invitedByUid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await updateDoc(doc(db, 'companyInvites', invite.id), {
+        status: 'accepted',
+        updatedAt: serverTimestamp(),
+      });
+
+      const userRef = doc(db, 'users', user.uid);
+      const userSnap = await getDoc(userRef);
+      if (!userSnap.exists()) {
+        await setDoc(userRef, {
+          uid: user.uid,
+          email,
+          displayName,
+          phone: '',
+          role: invite.role,
+          tenantId: invite.tenantId,
+          active: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
       setNeedsOnboarding(false);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `tenants/${invite.tenantId}/members/${user.uid}`);
@@ -833,6 +961,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         authLoading,
         profileLoading,
         tenantLoading,
+        invitesLoaded,
+        autoProvisioning,
+        autoProvisionError,
+        retryAutoProvision,
         needsOnboarding,
         isSuperAdmin,
         isPlatformConsoleUser,

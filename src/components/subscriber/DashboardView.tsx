@@ -8,7 +8,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowUpRight, DollarSign, FileText, Truck, Users } from 'lucide-react';
+import { ArrowUpRight, Calculator, DollarSign, FileText, Truck, Users } from 'lucide-react';
+import { computeMovingQuoteDashboardMetrics } from '../../lib/movingQuotes';
 import {
   FREIGHT_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
@@ -18,6 +19,7 @@ import {
   type Freight,
   type FreightExpense,
   type GeneralExpense,
+  type MovingQuote,
   type Receivable,
   type Revenue,
   type Vehicle,
@@ -31,6 +33,8 @@ interface DashboardViewProps {
   receivables: Receivable[];
   clients: Client[];
   vehicles: Vehicle[];
+  movingQuotes?: MovingQuote[];
+  canAccessMovingQuotes?: boolean;
   onNavigate: (tab: string) => void;
 }
 
@@ -42,6 +46,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   receivables,
   clients,
   vehicles,
+  movingQuotes = [],
+  canAccessMovingQuotes = false,
   onNavigate,
 }) => {
   const totalFreightRevenue = freights
@@ -93,6 +99,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const recentFreights = freights.slice(0, 5);
   const pendingReceivables = receivables.filter((r) => r.status !== 'paid').slice(0, 5);
   const activeVehicles = vehicles.filter((v) => v.status !== 'maintenance').length;
+  const movingMetrics = computeMovingQuoteDashboardMetrics(movingQuotes);
 
   return (
     <div className="space-y-6">
@@ -158,6 +165,70 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Moving Quotes KPIs */}
+      {canAccessMovingQuotes && (
+        <div className="bg-white border border-neutral-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Calculator className="w-4 h-4 text-emerald-600" />
+              <h2 className="text-sm font-bold text-neutral-950">Indicadores de Orçamentos de Mudanças</h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('orcamentos-mudancas')}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:text-emerald-800 whitespace-nowrap shrink-0"
+            >
+              Abrir Orçamentos de Mudanças
+              <ArrowUpRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
+            <div className="p-3.5 rounded-lg border border-neutral-200 bg-neutral-50/70">
+              <div className="text-[11px] font-medium text-neutral-500">Total de orçamentos</div>
+              <div className="mt-1 text-xl font-mono font-bold text-neutral-950 tabular-nums">
+                {movingMetrics.totalCount}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-neutral-200 bg-neutral-50/70">
+              <div className="text-[11px] font-medium text-neutral-500">Orçamentos enviados</div>
+              <div className="mt-1 text-xl font-mono font-bold text-amber-700 tabular-nums">
+                {movingMetrics.sentCount}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-neutral-200 bg-neutral-50/70">
+              <div className="text-[11px] font-medium text-neutral-500">Orçamentos aprovados</div>
+              <div className="mt-1 text-xl font-mono font-bold text-emerald-700 tabular-nums">
+                {movingMetrics.approvedCount}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-neutral-200 bg-neutral-50/70">
+              <div className="text-[11px] font-medium text-neutral-500">Orçamentos recusados</div>
+              <div className="mt-1 text-xl font-mono font-bold text-red-600 tabular-nums">
+                {movingMetrics.rejectedCount}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-neutral-200 bg-neutral-50/70">
+              <div className="text-[11px] font-medium text-neutral-500">Valor total em propostas</div>
+              <div className="mt-1 text-base sm:text-lg font-mono font-bold text-neutral-950 tabular-nums truncate">
+                {formatBRL(movingMetrics.totalProposedValue)}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-emerald-200 bg-emerald-50/60">
+              <div className="text-[11px] font-medium text-emerald-800">Valor convertido em fretes</div>
+              <div className="mt-1 text-base sm:text-lg font-mono font-bold text-emerald-700 tabular-nums truncate">
+                {formatBRL(movingMetrics.totalConvertedValue)}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Main Chart + Receivables Summary */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

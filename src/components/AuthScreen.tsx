@@ -16,7 +16,7 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { ROLE_LABELS, formatBRL, type PlanId } from '../types/domain';
 
-export type AuthScreenViewMode = 'login' | 'cadastro' | 'verify_email' | 'account_welcome';
+export type AuthScreenViewMode = 'login' | 'cadastro' | 'verify_email' | 'pending_invites';
 
 interface AuthScreenProps {
   viewMode: AuthScreenViewMode;
@@ -262,66 +262,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ viewMode, onNavigate }) 
     );
   };
 
-  // 2. Authenticated verified user on '/' without a linked company yet (NEVER renders the registration form on '/')
-  if (viewMode === 'account_welcome' && firebaseUser && firebaseUser.emailVerified) {
+  // 2. Pending invites gate when verified user has company/platform invites awaiting acceptance
+  if (viewMode === 'pending_invites' && firebaseUser && firebaseUser.emailVerified) {
     return (
       <div className="min-h-screen bg-neutral-950 flex items-center justify-center p-4 sm:p-6">
-        <div className="max-w-xl w-full space-y-5">
-          {renderPendingInvitesCard()}
-
-          <div className="bg-white border border-neutral-200 rounded-xl p-6 sm:p-8 space-y-5">
-            <div className="flex items-center justify-between gap-4 pb-5 border-b border-neutral-200">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
-                  <Truck className="w-5 h-5" />
-                </div>
-                <div>
-                  <h1 className="text-lg font-bold text-neutral-950">
-                    Conta autenticada — LIMA TRANSPORTES GESTÃO
-                  </h1>
-                  <p className="text-xs text-neutral-500">{firebaseUser.email}</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => void logout()}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-950"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                Sair
-              </button>
-            </div>
-
-            <div className="space-y-2">
-              <p className="text-sm text-neutral-700 leading-relaxed">
-                {hasPendingInvites
-                  ? 'Aceite um dos convites acima para acessar sua equipe ou prossiga para cadastrar uma nova transportadora.'
-                  : 'Sua conta está autenticada, mas ainda não possui uma transportadora vinculada.'}
-              </p>
-              <p className="text-xs text-neutral-500">
-                Para iniciar o teste grátis de 7 dias e configurar sua empresa, acesse a página de cadastro e planos.
-              </p>
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-3 pt-1">
-              <button
-                type="button"
-                onClick={() => onNavigate('/cadastro')}
-                className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg transition-colors"
-              >
-                Cadastrar transportadora / Conhecer planos
-                <ArrowRight className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => void logout()}
-                className="py-2.5 px-4 bg-neutral-100 hover:bg-neutral-200 text-neutral-800 text-sm font-medium rounded-lg transition-colors"
-              >
-                Trocar de conta
-              </button>
-            </div>
-          </div>
-        </div>
+        <div className="max-w-xl w-full space-y-5">{renderPendingInvitesCard()}</div>
       </div>
     );
   }

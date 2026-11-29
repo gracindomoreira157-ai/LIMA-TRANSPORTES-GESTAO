@@ -305,6 +305,28 @@ export function createApiApp(): Express {
 
     if (adminDb) {
       try {
+        const existingSnap = await adminDb.collection('tenants').doc(tenantId).get();
+        if (existingSnap.exists) {
+          const existingData = existingSnap.data() as {
+            planId?: string;
+            trialStartAt?: Timestamp;
+            trialEndAt?: Timestamp;
+            trialEndsAt?: string;
+          };
+          res.status(200).json({
+            ok: true,
+            mode: 'admin_sdk',
+            alreadyExists: true,
+            tenantId,
+            role: 'COMPANY_OWNER',
+            planId: existingData.planId || planId,
+            trialStartMs: existingData.trialStartAt?.toMillis() ?? trialStartMs,
+            trialEndMs: existingData.trialEndAt?.toMillis() ?? trialEndMs,
+            trialEndsAtISO: existingData.trialEndsAt || trialEndsAtISO,
+          });
+          return;
+        }
+
         const nowTs = Timestamp.fromMillis(trialStartMs);
         const endTs = Timestamp.fromMillis(trialEndMs);
         const batch = adminDb.batch();

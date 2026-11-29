@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import {
   BarChart3,
+  Calculator,
   CreditCard,
   FileText,
   LayoutDashboard,
@@ -25,6 +26,7 @@ import {
   type Freight,
   type FreightExpense,
   type GeneralExpense,
+  type MovingQuote,
   type Quote,
   type Receivable,
   type Revenue,
@@ -35,6 +37,7 @@ import { ClientsView } from './subscriber/ClientsView';
 import { DashboardView } from './subscriber/DashboardView';
 import { FinancialView } from './subscriber/FinancialView';
 import { FreightsView } from './subscriber/FreightsView';
+import { MovingQuotesView } from './subscriber/MovingQuotesView';
 import { QuotesView } from './subscriber/QuotesView';
 import { ReportsView } from './subscriber/ReportsView';
 import { TeamView } from './subscriber/TeamView';
@@ -46,6 +49,7 @@ type SubscriberTab =
   | 'veiculos'
   | 'fretes'
   | 'orcamentos'
+  | 'orcamentos-mudancas'
   | 'financeiro'
   | 'relatorios'
   | 'equipe'
@@ -63,6 +67,7 @@ const NAV_ITEMS: {
   { id: 'veiculos', moduleKey: 'vehicles', label: 'Veículos', icon: Truck, operational: true },
   { id: 'fretes', moduleKey: 'freights', label: 'Fretes', icon: Truck, operational: true },
   { id: 'orcamentos', moduleKey: 'quotes', label: 'Orçamentos', icon: FileText, operational: true },
+  { id: 'orcamentos-mudancas', moduleKey: 'quotes', label: 'Orçamentos de Mudanças', icon: Calculator, operational: true },
   { id: 'financeiro', moduleKey: 'financial', label: 'Financeiro', icon: Wallet, operational: true },
   { id: 'relatorios', moduleKey: 'reports', label: 'Relatórios de Lucro', icon: BarChart3, operational: true },
   { id: 'equipe', moduleKey: 'team', label: 'Equipe e Permissões', icon: UserCog, operational: true },
@@ -91,6 +96,7 @@ export const SubscriberWorkspace: React.FC = () => {
   const [freights, setFreights] = useState<Freight[]>([]);
   const [freightExpenses, setFreightExpenses] = useState<FreightExpense[]>([]);
   const [quotes, setQuotes] = useState<Quote[]>([]);
+  const [movingQuotes, setMovingQuotes] = useState<MovingQuote[]>([]);
   const [revenues, setRevenues] = useState<Revenue[]>([]);
   const [generalExpenses, setGeneralExpenses] = useState<GeneralExpense[]>([]);
   const [receivables, setReceivables] = useState<Receivable[]>([]);
@@ -225,8 +231,23 @@ export const SubscriberWorkspace: React.FC = () => {
           (err) => handleFirestoreError(err, OperationType.LIST, `tenants/${tid}/quotes`)
         )
       );
+      unsubs.push(
+        onSnapshot(
+          makeTenantQuery('movingQuotes'),
+          (snap) => {
+            const rows = snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<MovingQuote, 'id'>),
+            }));
+            rows.sort((a, b) => (b.movingDate || '').localeCompare(a.movingDate || ''));
+            setMovingQuotes(rows);
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, `tenants/${tid}/movingQuotes`)
+        )
+      );
     } else {
       setQuotes([]);
+      setMovingQuotes([]);
     }
 
     if (allowFinancial) {
@@ -340,7 +361,7 @@ export const SubscriberWorkspace: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-neutral-50 flex">
+    <div className="min-h-screen bg-neutral-50 flex print:hidden">
       {/* Desktop Sidebar (Jet Black) */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-neutral-950 text-white border-r border-neutral-800">
         <div className="px-5 py-5 border-b border-neutral-800 flex items-center gap-2.5">
@@ -532,6 +553,8 @@ export const SubscriberWorkspace: React.FC = () => {
                   receivables={receivables}
                   clients={clients}
                   vehicles={vehicles}
+                  movingQuotes={movingQuotes}
+                  canAccessMovingQuotes={allowQuotes}
                   onNavigate={(t) => setActiveTab(t as SubscriberTab)}
                 />
               )}
@@ -570,6 +593,18 @@ export const SubscriberWorkspace: React.FC = () => {
                   quotes={quotes}
                   clients={clients}
                   nextFreightNumber={freights.length + 1}
+                  onConvertedToFreight={() => setActiveTab('fretes')}
+                />
+              )}
+              {effectiveTab === 'orcamentos-mudancas' && allowQuotes && (
+                <MovingQuotesView
+                  tenant={tenant}
+                  ownerUid={tenant.ownerUid}
+                  movingQuotes={movingQuotes}
+                  clients={clients}
+                  nextFreightNumber={freights.length + 1}
+                  canConvertToFreight={allowFreights}
+                  canCreateClient={allowClients}
                   onConvertedToFreight={() => setActiveTab('fretes')}
                 />
               )}

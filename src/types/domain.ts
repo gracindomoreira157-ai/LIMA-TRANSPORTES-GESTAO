@@ -254,6 +254,79 @@ export interface Quote {
   updatedAt?: Timestamp;
 }
 
+export type MovingPropertyType = 'casa' | 'apartamento' | 'comercial';
+
+export type MovingQuoteStatus =
+  | 'draft'
+  | 'sent'
+  | 'awaiting_approval'
+  | 'approved'
+  | 'rejected'
+  | 'converted';
+
+export interface MovingAddress {
+  cep: string;
+  street: string;
+  number: string;
+  complement: string;
+  neighborhood: string;
+  city: string;
+  state: string;
+  propertyType: MovingPropertyType;
+  floor: string;
+  hasElevator: boolean;
+}
+
+export interface MovingDetails {
+  roomsCount: number;
+  boxesCount: number;
+  sofasCount: number;
+  bedsCount: number;
+  wardrobesCount: number;
+  fridgesCount: number;
+  washingMachinesCount: number;
+  tablesChairsCount: number;
+  otherFurniture: string;
+  needsDisassembly: boolean;
+  needsAssembly: boolean;
+  needsPacking: boolean;
+  helpersCount: number;
+  additionalNotes: string;
+}
+
+export interface MovingPricing {
+  transport: number;
+  helpers: number;
+  packing: number;
+  assemblyDisassembly: number;
+  stairsFee: number;
+  tolls: number;
+  otherCosts: number;
+  discount: number;
+  totalValue: number;
+}
+
+export interface MovingQuote {
+  id: string;
+  tenantId: string;
+  ownerUid: string;
+  code: string;
+  clientName: string;
+  clientPhone: string;
+  clientCpf?: string;
+  movingDate: string;
+  originAddress: MovingAddress;
+  destinationAddress: MovingAddress;
+  details: MovingDetails;
+  pricing: MovingPricing;
+  status: MovingQuoteStatus;
+  convertedFreightId?: string;
+  convertedFreightCode?: string;
+  convertedClientId?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
 export type RevenueCategory = 'frete' | 'servico_extra' | 'outros';
 
 export interface Revenue {
@@ -425,6 +498,21 @@ export const QUOTE_STATUS_LABELS: Record<QuoteStatus, string> = {
   approved: 'Aprovado',
   rejected: 'Recusado',
   converted: 'Convertido em Frete',
+};
+
+export const MOVING_PROPERTY_TYPE_LABELS: Record<MovingPropertyType, string> = {
+  casa: 'Casa',
+  apartamento: 'Apartamento',
+  comercial: 'Comercial',
+};
+
+export const MOVING_QUOTE_STATUS_LABELS: Record<MovingQuoteStatus, string> = {
+  draft: 'Em elaboração',
+  sent: 'Enviado ao cliente',
+  awaiting_approval: 'Aguardando aprovação',
+  approved: 'Aprovado',
+  rejected: 'Recusado',
+  converted: 'Convertido em frete',
 };
 
 export const VEHICLE_STATUS_LABELS: Record<VehicleStatus, string> = {

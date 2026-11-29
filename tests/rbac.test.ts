@@ -375,7 +375,23 @@ test('Redirecionamento inicial: Login em /, Cadastro apenas em /cadastro ou /cri
     { destination: 'platform_console', redirectToPath: null }
   );
 
-  // 7. Usuário autenticado sem empresa em '/' NÃO vê formulário de cadastro diretamente em '/'
+  // 7. Usuário autenticado sem empresa em '/' NÃO vê tela de boas-vindas/cadastro; inicia carregamento direto para o painel (ou convites se houver)
+  assert.deepEqual(
+    resolveAppDestination({
+      pathname: '/',
+      authLoading: false,
+      profileLoading: false,
+      tenantLoading: false,
+      provisioningTenant: false,
+      isAuthenticated: true,
+      emailVerified: true,
+      effectiveRole: 'COMPANY_OWNER',
+      hasTenant: false,
+      hasPendingInvites: false,
+    }),
+    { destination: 'loading', redirectToPath: null }
+  );
+
   assert.deepEqual(
     resolveAppDestination({
       pathname: '/',
@@ -386,8 +402,9 @@ test('Redirecionamento inicial: Login em /, Cadastro apenas em /cadastro ou /cri
       emailVerified: true,
       effectiveRole: 'COMPANY_OWNER',
       hasTenant: false,
+      hasPendingInvites: true,
     }),
-    { destination: 'account_welcome', redirectToPath: null }
+    { destination: 'pending_invites', redirectToPath: null }
   );
 
   // 8. Usuário autenticado sem empresa em '/cadastro' vê o formulário de cadastro de transportadora
@@ -405,4 +422,5 @@ test('Redirecionamento inicial: Login em /, Cadastro apenas em /cadastro ou /cri
     { destination: 'cadastro', redirectToPath: null }
   );
 });
+
 

@@ -76,6 +76,7 @@ test('Firestore Rules: proteção SUPER_ADMIN, bloqueio de finanças privadas pa
   assert.match(privateSubcollectionsSection, /hasTenantModulePerm\(tenantId, 'financial'\)/);
   assert.match(privateSubcollectionsSection, /hasTenantModulePerm\(tenantId, 'freights'\)/);
   assert.match(privateSubcollectionsSection, /hasTenantModulePerm\(tenantId, 'clients'\)/);
+  assert.match(privateSubcollectionsSection, /hasTenantModulePerm\(tenantId, 'quotes'\)/);
 });
 
 test('Mercado Pago HMAC: validação de assinatura válida vs assinatura adulterada', () => {

@@ -232,7 +232,7 @@ export type AppViewDestination =
   | 'verify_email'
   | 'platform_console'
   | 'subscriber_workspace'
-  | 'account_welcome';
+  | 'pending_invites';
 
 export function isSignupRoutePath(pathname: string): boolean {
   const normalized = pathname.replace(/\/+$/, '') || '/';
@@ -244,10 +244,12 @@ export function resolveAppDestination(params: {
   authLoading: boolean;
   profileLoading: boolean;
   tenantLoading: boolean;
+  provisioningTenant?: boolean;
   isAuthenticated: boolean;
   emailVerified: boolean;
   effectiveRole: UserRole;
   hasTenant: boolean;
+  hasPendingInvites?: boolean;
 }): { destination: AppViewDestination; redirectToPath: string | null } {
   const onSignupRoute = isSignupRoutePath(params.pathname);
 
@@ -266,7 +268,7 @@ export function resolveAppDestination(params: {
     return { destination: 'verify_email', redirectToPath: null };
   }
 
-  if (params.profileLoading || params.tenantLoading) {
+  if (params.profileLoading || params.tenantLoading || params.provisioningTenant) {
     return { destination: 'loading', redirectToPath: null };
   }
 
@@ -288,7 +290,12 @@ export function resolveAppDestination(params: {
     return { destination: 'cadastro', redirectToPath: null };
   }
 
-  // Never render the "Cadastrar Nova Transportadora" form directly on '/'.
-  return { destination: 'account_welcome', redirectToPath: null };
+  if (params.hasPendingInvites) {
+    return { destination: 'pending_invites', redirectToPath: null };
+  }
+
+  // On '/', verified users without a company auto-provision directly into the Dashboard.
+  return { destination: 'loading', redirectToPath: null };
 }
+
 

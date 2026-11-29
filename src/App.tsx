@@ -14,7 +14,14 @@ const AppRouter: React.FC = () => {
     authLoading,
     profileLoading,
     tenantLoading,
+    invitesLoaded,
+    autoProvisioning,
+    autoProvisionError,
+    retryAutoProvision,
     tenant,
+    pendingPlatformInvites,
+    pendingCompanyInvites,
+    logout,
   } = useAuth();
 
   const [pathname, setPathname] = useState<string>(() => window.location.pathname || '/');
@@ -39,15 +46,20 @@ const AppRouter: React.FC = () => {
     }
   }, []);
 
+  const hasPendingInvites =
+    pendingPlatformInvites.length > 0 || pendingCompanyInvites.length > 0;
+
   const { destination, redirectToPath } = resolveAppDestination({
     pathname,
     authLoading,
     profileLoading,
-    tenantLoading,
+    tenantLoading: tenantLoading || (Boolean(firebaseUser?.emailVerified) && !invitesLoaded),
+    provisioningTenant: autoProvisioning,
     isAuthenticated: Boolean(firebaseUser),
     emailVerified: Boolean(firebaseUser?.emailVerified),
     effectiveRole,
     hasTenant: Boolean(tenant),
+    hasPendingInvites,
   });
 
   useEffect(() => {
@@ -55,6 +67,36 @@ const AppRouter: React.FC = () => {
       navigate(redirectToPath, { replace: true });
     }
   }, [redirectToPath, pathname, navigate]);
+
+  if (autoProvisionError && !tenant && firebaseUser?.emailVerified) {
+    return (
+      <div className="min-h-screen bg-neutral-950 text-white flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white text-neutral-950 border border-neutral-200 rounded-xl p-6 space-y-4">
+          <div className="w-10 h-10 rounded-lg bg-emerald-600 text-white flex items-center justify-center">
+            <Truck className="w-5 h-5" />
+          </div>
+          <h1 className="text-base font-bold">Não foi possível abrir o painel</h1>
+          <p className="text-xs text-neutral-600 leading-relaxed">{autoProvisionError}</p>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={retryAutoProvision}
+              className="flex-1 py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg"
+            >
+              Tentar novamente
+            </button>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="py-2.5 px-4 bg-neutral-100 hover:bg-neutral-200 text-neutral-800 text-xs font-medium rounded-lg"
+            >
+              Sair
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (destination === 'loading') {
     return (
@@ -66,7 +108,9 @@ const AppRouter: React.FC = () => {
           LIMA TRANSPORTES GESTÃO
         </div>
         <p className="text-xs text-neutral-400 mt-1.5">
-          Verificando sessão, empresa e permissões de acesso...
+          {autoProvisioning
+            ? 'Preparando o painel da sua transportadora...'
+            : 'Verificando sessão, empresa e permissões de acesso...'}
         </p>
       </div>
     );
