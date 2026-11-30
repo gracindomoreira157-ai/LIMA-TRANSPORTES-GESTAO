@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   addDoc,
   collection,
   deleteDoc,
   doc,
+  getDocFromServer,
   serverTimestamp,
   updateDoc,
   writeBatch,
@@ -16,6 +17,7 @@ import {
   CheckCircle2,
   Eye,
   FileDown,
+  Loader2,
   MessageCircle,
   Pencil,
   Plus,
@@ -24,20 +26,34 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useAuth } from '../../contexts/AuthContext';
+import { validateCpfOrCnpj, type CnpjLookupResult } from '../../lib/brDocuments';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
+import { formatCepMask, lookupAddressByCep, normalizeCepDigits } from '../../lib/cep';
+import { CnpjInfoCard, CpfLookupConsentBox, DocumentLookupField } from '../common/DocumentCepTools';
+import {
+  evaluateTenantSubscription,
+  hasCompanyModuleAccess,
+  hasServerSubscriptionTimestamps,
+} from '../../lib/rbac';
 import {
   buildFreightPayloadFromMovingQuote,
+  buildMovingQuoteWritePayload,
   calculateMovingQuoteSubtotal,
   calculateMovingQuoteTotal,
   createEmptyMovingAddress,
   createEmptyMovingDetails,
   createEmptyMovingPricing,
+  diagnoseMovingQuoteAccess,
   filterMovingQuotes,
   formatMovingAddressFull,
   formatMovingAddressShort,
+  formatMovingQuoteFirestoreError,
+  parseBrazilianNumberInput,
   sanitizeMovingAddress,
   sanitizeMovingDetails,
   sanitizeMovingPricing,
+  type MovingQuoteErrorContext,
 } from '../../lib/movingQuotes';
 import {
   buildMovingQuoteWhatsAppUrl,
@@ -57,6 +73,7 @@ import {
   type MovingQuote,
   type MovingQuoteStatus,
   type Tenant,
+  type TenantMember,
 } from '../../types/domain';
 
 interface MovingQuotesViewProps {
@@ -94,7 +111,7 @@ function getStatusColorClass(status: MovingQuoteStatus): string {
 interface AddressFormSectionProps {
   title: string;
   address: MovingAddress;
-  onChange: (next: MovingAddress) => void;
+  onChange: React.Dispatch<React.SetStateAction<MovingAddress>>;
   idPrefix: string;
 }
 
@@ -104,8 +121,70 @@ const AddressFormSection: React.FC<AddressFormSectionProps> = ({
   onChange,
   idPrefix,
 }) => {
+  const [cepLoading, setCepLoading] = useState(false);
+  const [cepFeedback, setCepFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
+    null
+  );
+  const lastFetchedCepRef = useRef<string>('');
+  const abortControllerRef = useRef<AbortController | null>(null);
+
   const updateField = <K extends keyof MovingAddress>(key: K, value: MovingAddress[K]) => {
-    onChange({ ...address, [key]: value });
+    onChange((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const runCepLookup = async (rawCep: string) => {
+    const digits = normalizeCepDigits(rawCep);
+    if (digits.length !== 8) {
+      setCepFeedback({ type: 'error', text: 'Informe 8 dígitos para buscar o CEP.' });
+      return;
+    }
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setCepLoading(true);
+    setCepFeedback(null);
+    lastFetchedCepRef.current = digits;
+
+    try {
+      const data = await lookupAddressByCep(digits, controller.signal);
+      onChange((prev) => ({
+        ...prev,
+        cep: data.cep || formatCepMask(digits),
+        street: data.street || prev.street,
+        complement: prev.complement || data.complement || '',
+        neighborhood: data.neighborhood || prev.neighborhood,
+        city: data.city || prev.city,
+        state: data.state || prev.state,
+      }));
+      setCepFeedback({
+        type: 'success',
+        text: `CEP encontrado: ${data.city}/${data.state}.`,
+      });
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      setCepFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'CEP não encontrado.',
+      });
+    } finally {
+      setCepLoading(false);
+    }
+  };
+
+  const handleCepChange = (rawValue: string) => {
+    const masked = formatCepMask(rawValue);
+    const digits = normalizeCepDigits(rawValue);
+    updateField('cep', masked);
+    if (digits.length < 8) {
+      setCepFeedback(null);
+      lastFetchedCepRef.current = '';
+      return;
+    }
+    if (digits.length === 8 && digits !== lastFetchedCepRef.current) {
+      void runCepLookup(digits);
+    }
   };
 
   return (
@@ -113,27 +192,53 @@ const AddressFormSection: React.FC<AddressFormSectionProps> = ({
       <legend className="px-2 text-xs font-bold text-neutral-950">{title}</legend>
 
       <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-        <div className="sm:col-span-3">
+        <div className="sm:col-span-4">
           <label htmlFor={`${idPrefix}-cep`} className="block text-xs font-medium text-neutral-700 mb-1">
-            CEP
+            CEP (busca automática)
           </label>
-          <input
-            id={`${idPrefix}-cep`}
-            type="text"
-            value={address.cep}
-            onChange={(e) => updateField('cep', e.target.value)}
-            placeholder="00000-000"
-            className="w-full px-3 py-2 text-sm font-mono bg-white border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
-          />
+          <div className="flex items-center gap-1.5">
+            <input
+              id={`${idPrefix}-cep`}
+              type="text"
+              inputMode="numeric"
+              maxLength={9}
+              value={address.cep}
+              onChange={(e) => handleCepChange(e.target.value)}
+              placeholder="00000-000"
+              className="w-full px-3 py-2 text-sm font-mono bg-white border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
+            />
+            <button
+              type="button"
+              disabled={cepLoading}
+              onClick={() => void runCepLookup(address.cep)}
+              title="Buscar endereço pelo CEP"
+              className="inline-flex items-center justify-center gap-1 px-2.5 py-2 bg-neutral-950 hover:bg-neutral-800 text-white text-xs font-semibold rounded-lg transition-colors disabled:opacity-60 shrink-0"
+            >
+              {cepLoading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+              ) : (
+                <Search className="w-3.5 h-3.5 text-emerald-400" />
+              )}
+              <span>{cepLoading ? '...' : 'Buscar'}</span>
+            </button>
+          </div>
+          {cepFeedback && (
+            <p
+              className={`mt-1 text-[11px] font-medium ${
+                cepFeedback.type === 'success' ? 'text-emerald-700' : 'text-red-600'
+              }`}
+            >
+              {cepFeedback.text}
+            </p>
+          )}
         </div>
-        <div className="sm:col-span-7">
+        <div className="sm:col-span-6">
           <label htmlFor={`${idPrefix}-street`} className="block text-xs font-medium text-neutral-700 mb-1">
-            Rua / Avenida *
+            Rua / Avenida
           </label>
           <input
             id={`${idPrefix}-street`}
             type="text"
-            required
             value={address.street}
             onChange={(e) => updateField('street', e.target.value)}
             placeholder="Av. Paulista"
@@ -189,7 +294,6 @@ const AddressFormSection: React.FC<AddressFormSectionProps> = ({
           <input
             id={`${idPrefix}-city`}
             type="text"
-            required
             value={address.city}
             onChange={(e) => updateField('city', e.target.value)}
             placeholder="São Paulo"
@@ -277,6 +381,35 @@ const AddressFormSection: React.FC<AddressFormSectionProps> = ({
   );
 };
 
+type PricingInputKey = keyof Omit<MovingPricing, 'totalValue'>;
+
+function createEmptyPricingInputs(): Record<PricingInputKey, string> {
+  return {
+    transport: '',
+    helpers: '',
+    packing: '',
+    assemblyDisassembly: '',
+    stairsFee: '',
+    tolls: '',
+    otherCosts: '',
+    discount: '',
+  };
+}
+
+function pricingToInputs(p: MovingPricing): Record<PricingInputKey, string> {
+  const fmt = (n: number) => (n > 0 ? String(n).replace('.', ',') : '');
+  return {
+    transport: fmt(p.transport),
+    helpers: fmt(p.helpers),
+    packing: fmt(p.packing),
+    assemblyDisassembly: fmt(p.assemblyDisassembly),
+    stairsFee: fmt(p.stairsFee),
+    tolls: fmt(p.tolls),
+    otherCosts: fmt(p.otherCosts),
+    discount: fmt(p.discount),
+  };
+}
+
 export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
   tenant,
   ownerUid,
@@ -287,6 +420,7 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
   canCreateClient,
   onConvertedToFreight,
 }) => {
+  const { firebaseUser, userProfile, effectiveRole, tenantMember, getIdToken } = useAuth();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [dateFrom, setDateFrom] = useState('');
@@ -302,6 +436,8 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
   const [convertingId, setConvertingId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const formErrorRef = useRef<HTMLDivElement | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Form states
@@ -309,12 +445,16 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
   const [clientName, setClientName] = useState('');
   const [clientPhone, setClientPhone] = useState('');
   const [clientCpf, setClientCpf] = useState('');
+  const [clientCnpjInfo, setClientCnpjInfo] = useState<CnpjLookupResult | null>(null);
   const [movingDate, setMovingDate] = useState(todayISO());
   const [status, setStatus] = useState<MovingQuoteStatus>('draft');
   const [originAddress, setOriginAddress] = useState<MovingAddress>(createEmptyMovingAddress());
   const [destinationAddress, setDestinationAddress] = useState<MovingAddress>(createEmptyMovingAddress());
   const [details, setDetails] = useState<MovingDetails>(createEmptyMovingDetails());
   const [pricing, setPricing] = useState<MovingPricing>(createEmptyMovingPricing());
+  const [pricingInputs, setPricingInputs] = useState<Record<PricingInputKey, string>>(
+    createEmptyPricingInputs()
+  );
 
   const filteredQuotes = useMemo(
     () =>
@@ -330,6 +470,13 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
   const subtotalPreview = useMemo(() => calculateMovingQuoteSubtotal(pricing), [pricing]);
   const totalPreview = useMemo(() => calculateMovingQuoteTotal(pricing), [pricing]);
 
+  const showFormError = (message: string) => {
+    setFormError(message);
+    window.requestAnimationFrame(() => {
+      formErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  };
+
   const openCreate = () => {
     setFormError(null);
     setEditing(null);
@@ -337,39 +484,43 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
     setClientName('');
     setClientPhone('');
     setClientCpf('');
+    setClientCnpjInfo(null);
     setMovingDate(todayISO());
     setStatus('draft');
     setOriginAddress(createEmptyMovingAddress());
     setDestinationAddress(createEmptyMovingAddress());
     setDetails(createEmptyMovingDetails());
     setPricing(createEmptyMovingPricing());
+    setPricingInputs(createEmptyPricingInputs());
     setModalOpen(true);
   };
 
   const openEdit = (q: MovingQuote) => {
     setFormError(null);
     setEditing(q);
-    setCode(q.code);
-    setClientName(q.clientName);
-    setClientPhone(q.clientPhone);
+    setCode(q.code || '');
+    setClientName(q.clientName || '');
+    setClientPhone(q.clientPhone || '');
     setClientCpf(q.clientCpf || '');
+    setClientCnpjInfo(null);
     setMovingDate(q.movingDate || todayISO());
-    setStatus(q.status);
+    setStatus(q.status || 'draft');
     setOriginAddress({ ...createEmptyMovingAddress(), ...q.originAddress });
     setDestinationAddress({ ...createEmptyMovingAddress(), ...q.destinationAddress });
     setDetails({ ...createEmptyMovingDetails(), ...q.details });
-    setPricing({ ...createEmptyMovingPricing(), ...q.pricing });
+    const sanitizedPricing = sanitizeMovingPricing({ ...createEmptyMovingPricing(), ...q.pricing });
+    setPricing(sanitizedPricing);
+    setPricingInputs(pricingToInputs(sanitizedPricing));
     setModalOpen(true);
   };
 
-  const updatePricingField = (key: keyof Omit<MovingPricing, 'totalValue'>, rawValue: string) => {
-    const parsed = Math.max(0, Number(rawValue) || 0);
+  const updatePricingField = (key: PricingInputKey, rawValue: string) => {
+    const cleanedDisplay = rawValue.replace(/[^0-9.,]/g, '');
+    setPricingInputs((prev) => ({ ...prev, [key]: cleanedDisplay }));
+    const parsed = parseBrazilianNumberInput(cleanedDisplay);
     setPricing((prev) => {
       const nextBase = { ...prev, [key]: parsed };
-      return {
-        ...nextBase,
-        totalValue: calculateMovingQuoteTotal(nextBase),
-      };
+      return sanitizeMovingPricing(nextBase);
     });
   };
 
@@ -390,16 +541,190 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
     setDetails((prev) => ({ ...prev, [key]: parsed }));
   };
 
+  const resolvedOwnerUid = (ownerUid || tenant.ownerUid || firebaseUser?.uid || '').trim();
+
+  const buildErrorContextFromState = (
+    targetTenant: Tenant,
+    targetMember: TenantMember | null | undefined,
+    liveEmailVerified: boolean,
+    nowMs: number = Date.now()
+  ): MovingQuoteErrorContext => {
+    const subEval = evaluateTenantSubscription(targetTenant, nowMs);
+    const effectiveUserTenantId =
+      userProfile?.tenantId ||
+      (targetTenant.ownerUid && firebaseUser?.uid && targetTenant.ownerUid === firebaseUser.uid
+        ? targetTenant.id
+        : targetMember?.tenantId || '');
+    const hasQuotesAccess = hasCompanyModuleAccess({
+      role: effectiveRole,
+      member: targetMember,
+      userTenantId: effectiveUserTenantId,
+      targetTenantId: targetTenant.id,
+      module: 'quotes',
+      currentUid: firebaseUser?.uid,
+      tenantOwnerUid: targetTenant.ownerUid,
+    });
+    return {
+      isAuthenticated: Boolean(firebaseUser),
+      emailVerified: liveEmailVerified,
+      subscriptionBlocked: effectiveRole === 'SUPER_ADMIN' ? false : subEval.isBlocked,
+      subscriptionReason: subEval.reason,
+      hasModuleAccess: hasQuotesAccess,
+      isTenantOwner: Boolean(firebaseUser?.uid && targetTenant.ownerUid === firebaseUser.uid),
+      hasServerTimestamps:
+        effectiveRole === 'SUPER_ADMIN' ? true : hasServerSubscriptionTimestamps(targetTenant),
+    };
+  };
+
+  const resolveLiveErrorContext = async (): Promise<MovingQuoteErrorContext> => {
+    const fallbackCtx = buildErrorContextFromState(
+      tenant,
+      tenantMember,
+      Boolean(firebaseUser?.emailVerified)
+    );
+    if (!firebaseUser || !tenant.id) return fallbackCtx;
+
+    let liveEmailVerified = Boolean(firebaseUser.emailVerified);
+    try {
+      const tokenRes = await firebaseUser.getIdTokenResult(true);
+      liveEmailVerified = tokenRes.claims.email_verified === true;
+    } catch {
+      // Keep current emailVerified state if token refresh fails offline
+    }
+
+    let serverNowMs = Date.now();
+    try {
+      const token = await firebaseUser.getIdToken();
+      const ctxRes = await fetch('/api/auth/session-context', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (ctxRes.ok) {
+        const ctxJson = (await ctxRes.json()) as { serverTimeMs?: number };
+        if (typeof ctxJson.serverTimeMs === 'number' && Number.isFinite(ctxJson.serverTimeMs)) {
+          serverNowMs = ctxJson.serverTimeMs;
+        }
+      }
+    } catch {
+      // Fallback to local clock if backend route is unreachable
+    }
+
+    let liveTenant: Tenant = tenant;
+    try {
+      const tenantSnap = await getDocFromServer(doc(db, 'tenants', tenant.id));
+      if (tenantSnap.exists()) {
+        liveTenant = tenantSnap.data() as Tenant;
+      }
+    } catch {
+      // Keep cached tenant if server read fails
+    }
+
+    let liveMember: TenantMember | null | undefined = tenantMember;
+    try {
+      const memberSnap = await getDocFromServer(
+        doc(db, 'tenants', tenant.id, 'members', firebaseUser.uid)
+      );
+      liveMember = memberSnap.exists() ? (memberSnap.data() as TenantMember) : null;
+    } catch {
+      // Keep cached member if server read fails
+    }
+
+    return buildErrorContextFromState(liveTenant, liveMember, liveEmailVerified, serverNowMs);
+  };
+
+  const ensureVerifiedAuthToken = async (): Promise<boolean> => {
+    if (!firebaseUser) return false;
+    const tokenRes = await firebaseUser.getIdTokenResult();
+    if (tokenRes.claims.email_verified !== true) {
+      await firebaseUser.getIdToken(true);
+      const refreshed = await firebaseUser.getIdTokenResult();
+      return refreshed.claims.email_verified === true;
+    }
+    return true;
+  };
+
+  const buildDraftQuoteFromForm = (): MovingQuote => ({
+    id: editing?.id || 'draft-preview',
+    tenantId: tenant.id,
+    ownerUid: resolvedOwnerUid,
+    code: (code.trim() || `MUD-${new Date().getFullYear()}-001`).slice(0, 32),
+    clientName: clientName.trim() || 'Cliente',
+    clientPhone: clientPhone.trim(),
+    clientCpf: clientCpf.trim(),
+    movingDate: (movingDate || todayISO()).trim(),
+    originAddress: sanitizeMovingAddress(originAddress),
+    destinationAddress: sanitizeMovingAddress(destinationAddress),
+    details: sanitizeMovingDetails(details),
+    pricing: sanitizeMovingPricing(pricing),
+    status,
+  });
+
+  const handleDownloadPdf = (q: MovingQuote) => {
+    try {
+      generateMovingQuotePdf(q, tenant, { save: true });
+      setFeedback({ type: 'success', text: `PDF do orçamento ${q.code} gerado com sucesso.` });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Não foi possível gerar o PDF do orçamento.',
+      });
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
-    if (clientName.trim().length < 2) {
-      setFormError('Informe o nome completo do cliente (mínimo 2 caracteres).');
+    const accessDiag = diagnoseMovingQuoteAccess({
+      isAuthenticated: Boolean(firebaseUser),
+      emailVerified: Boolean(firebaseUser?.emailVerified),
+      uid: firebaseUser?.uid,
+      role: effectiveRole,
+      userTenantId: userProfile?.tenantId,
+      tenant,
+      member: tenantMember,
+    });
+
+    if (!accessDiag.allowed) {
+      showFormError(
+        accessDiag.message || 'Sem autorização para salvar este orçamento de mudança.'
+      );
       return;
     }
-    if (!originAddress.city.trim() || !destinationAddress.city.trim()) {
-      setFormError('Informe a cidade nos endereços de origem e destino.');
+
+    if (clientCpf.trim()) {
+      const docCheck = validateCpfOrCnpj(clientCpf);
+      if (!docCheck.valid) {
+        showFormError(docCheck.error || 'CPF/CNPJ do cliente inválido.');
+        return;
+      }
+    }
+
+    let basePayload: ReturnType<typeof buildMovingQuoteWritePayload>;
+    try {
+      basePayload = buildMovingQuoteWritePayload({
+        code,
+        clientName,
+        clientPhone,
+        clientCpf,
+        movingDate,
+        originAddress,
+        destinationAddress,
+        details,
+        pricing,
+        status,
+      });
+    } catch (validationErr) {
+      showFormError(
+        validationErr instanceof Error
+          ? validationErr.message
+          : 'Verifique os campos obrigatórios do orçamento.'
+      );
+      return;
+    }
+
+    if (!tenant.id || !resolvedOwnerUid) {
+      showFormError('Sessão da empresa incompleta. Recarregue a página e tente novamente.');
       return;
     }
 
@@ -407,36 +732,34 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
     const colPath = `tenants/${tenant.id}/movingQuotes`;
 
     try {
-      const cleanPricing = sanitizeMovingPricing(pricing);
-      const basePayload = {
-        code: (code.trim() || `MUD-${new Date().getFullYear()}-001`).slice(0, 32),
-        clientName: clientName.trim().slice(0, 120),
-        clientPhone: clientPhone.trim().slice(0, 32),
-        clientCpf: clientCpf.trim().slice(0, 24),
-        movingDate: (movingDate || todayISO()).slice(0, 32),
-        originAddress: sanitizeMovingAddress(originAddress),
-        destinationAddress: sanitizeMovingAddress(destinationAddress),
-        details: sanitizeMovingDetails(details),
-        pricing: cleanPricing,
-        status,
-        updatedAt: serverTimestamp(),
-      };
+      const hasVerifiedClaim = await ensureVerifiedAuthToken();
+      if (!hasVerifiedClaim) {
+        showFormError(
+          'Seu token de autenticação ainda não reflete a verificação do e-mail. Saia e entre novamente para atualizar sua sessão.'
+        );
+        return;
+      }
 
       if (editing) {
-        await updateDoc(doc(db, colPath, editing.id), basePayload);
+        await updateDoc(doc(db, colPath, editing.id), {
+          ...basePayload,
+          updatedAt: serverTimestamp(),
+        });
         setFeedback({ type: 'success', text: `Orçamento ${basePayload.code} atualizado com sucesso.` });
       } else {
         await addDoc(collection(db, colPath), {
           ...basePayload,
           tenantId: tenant.id,
-          ownerUid,
+          ownerUid: resolvedOwnerUid,
           createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
         });
         setFeedback({ type: 'success', text: `Orçamento ${basePayload.code} salvo com sucesso.` });
       }
       setModalOpen(false);
     } catch (error) {
-      setFormError('Não foi possível salvar o orçamento. Verifique os dados informados.');
+      const liveCtx = await resolveLiveErrorContext();
+      showFormError(formatMovingQuoteFirestoreError(error, liveCtx));
       handleFirestoreError(error, editing ? OperationType.UPDATE : OperationType.CREATE, colPath);
     } finally {
       setSaving(false);
@@ -445,15 +768,47 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
+    setDeleteError(null);
+
+    const accessDiag = diagnoseMovingQuoteAccess({
+      isAuthenticated: Boolean(firebaseUser),
+      emailVerified: Boolean(firebaseUser?.emailVerified),
+      uid: firebaseUser?.uid,
+      role: effectiveRole,
+      userTenantId: userProfile?.tenantId,
+      tenant,
+      member: tenantMember,
+    });
+
+    if (!accessDiag.allowed) {
+      const msg = accessDiag.message || 'Sem autorização para excluir este orçamento.';
+      setDeleteError(msg);
+      setFeedback({ type: 'error', text: msg });
+      return;
+    }
+
     setDeleting(true);
     const colPath = `tenants/${tenant.id}/movingQuotes`;
     try {
+      const hasVerifiedClaim = await ensureVerifiedAuthToken();
+      if (!hasVerifiedClaim) {
+        const msg =
+          'Seu token de autenticação ainda não reflete a verificação do e-mail. Saia e entre novamente.';
+        setDeleteError(msg);
+        setFeedback({ type: 'error', text: msg });
+        return;
+      }
+
       await deleteDoc(doc(db, colPath, deleteTarget.id));
       setFeedback({ type: 'success', text: `Orçamento ${deleteTarget.code} excluído.` });
       if (detailQuote?.id === deleteTarget.id) setDetailQuote(null);
       setDeleteTarget(null);
+      setDeleteError(null);
     } catch (error) {
-      setFeedback({ type: 'error', text: 'Erro ao excluir orçamento de mudança.' });
+      const liveCtx = await resolveLiveErrorContext();
+      const friendly = formatMovingQuoteFirestoreError(error, liveCtx);
+      setDeleteError(friendly);
+      setFeedback({ type: 'error', text: friendly });
       handleFirestoreError(error, OperationType.DELETE, `${colPath}/${deleteTarget.id}`);
     } finally {
       setDeleting(false);
@@ -462,6 +817,24 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
 
   const handleConvertToFreight = async (q: MovingQuote) => {
     setFeedback(null);
+
+    const accessDiag = diagnoseMovingQuoteAccess({
+      isAuthenticated: Boolean(firebaseUser),
+      emailVerified: Boolean(firebaseUser?.emailVerified),
+      uid: firebaseUser?.uid,
+      role: effectiveRole,
+      userTenantId: userProfile?.tenantId,
+      tenant,
+      member: tenantMember,
+    });
+
+    if (!accessDiag.allowed) {
+      setFeedback({
+        type: 'error',
+        text: accessDiag.message || 'Sem autorização para converter este orçamento.',
+      });
+      return;
+    }
 
     if (!canConvertToFreight) {
       setFeedback({
@@ -481,6 +854,15 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
 
     setConvertingId(q.id);
     try {
+      const hasVerifiedClaim = await ensureVerifiedAuthToken();
+      if (!hasVerifiedClaim) {
+        setFeedback({
+          type: 'error',
+          text: 'Seu token de autenticação ainda não reflete a verificação do e-mail. Saia e entre novamente.',
+        });
+        return;
+      }
+
       const freightRef = doc(collection(db, `tenants/${tenant.id}/freights`));
       const newClientRef = doc(collection(db, `tenants/${tenant.id}/clients`));
       const freightCode = `FRT-${new Date().getFullYear()}-${String(nextFreightNumber).padStart(3, '0')}`;
@@ -488,7 +870,7 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
       const { freightData, newClientData, matchedClient } = buildFreightPayloadFromMovingQuote({
         quote: q,
         tenantId: tenant.id,
-        ownerUid,
+        ownerUid: resolvedOwnerUid,
         freightCode,
         existingClients: clients,
         resolvedClientIdIfNew: newClientRef.id,
@@ -528,9 +910,10 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
       });
       onConvertedToFreight();
     } catch (error) {
+      const liveCtx = await resolveLiveErrorContext();
       setFeedback({
         type: 'error',
-        text: error instanceof Error ? error.message : 'Erro ao converter orçamento em frete.',
+        text: formatMovingQuoteFirestoreError(error, liveCtx),
       });
       handleFirestoreError(
         error,
@@ -745,7 +1128,7 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => generateMovingQuotePdf(q, tenant)}
+                          onClick={() => handleDownloadPdf(q)}
                           title="Gerar PDF"
                           className="p-1.5 text-neutral-700 hover:text-neutral-950 hover:bg-neutral-100 rounded-md"
                         >
@@ -778,7 +1161,10 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => setDeleteTarget(q)}
+                          onClick={() => {
+                            setDeleteError(null);
+                            setDeleteTarget(q);
+                          }}
                           title="Excluir orçamento"
                           className="p-1.5 text-neutral-500 hover:text-red-600 hover:bg-red-50 rounded-md"
                         >
@@ -816,10 +1202,14 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSave} className="p-5 sm:p-6 space-y-6">
+            <form onSubmit={handleSave} noValidate className="p-5 sm:p-6 space-y-6">
               {formError && (
-                <div className="px-4 py-3 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700">
-                  {formError}
+                <div
+                  ref={formErrorRef}
+                  className="px-4 py-3 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700 flex items-center gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{formError}</span>
                 </div>
               )}
 
@@ -832,7 +1222,6 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
                     <label className="block text-xs font-medium text-neutral-700 mb-1">Código *</label>
                     <input
                       type="text"
-                      required
                       value={code}
                       onChange={(e) => setCode(e.target.value)}
                       className="w-full px-3 py-2 text-sm font-mono border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
@@ -842,7 +1231,6 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
                     <label className="block text-xs font-medium text-neutral-700 mb-1">Nome completo *</label>
                     <input
                       type="text"
-                      required
                       value={clientName}
                       onChange={(e) => setClientName(e.target.value)}
                       placeholder="Ex: Maria Oliveira Santos"
@@ -868,11 +1256,10 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="block text-xs font-medium text-neutral-700 mb-1">
-                      Telefone / WhatsApp *
+                      Telefone / WhatsApp
                     </label>
                     <input
                       type="text"
-                      required
                       value={clientPhone}
                       onChange={(e) => setClientPhone(e.target.value)}
                       placeholder="(11) 99999-9999"
@@ -880,15 +1267,29 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-neutral-700 mb-1">
-                      CPF (opcional)
-                    </label>
-                    <input
-                      type="text"
+                    <DocumentLookupField
+                      mode="cpf_or_cnpj"
+                      label="CPF / CNPJ (opcional)"
                       value={clientCpf}
-                      onChange={(e) => setClientCpf(e.target.value)}
-                      placeholder="000.000.000-00"
-                      className="w-full px-3 py-2 text-sm font-mono border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                      onChangeValue={(masked) => {
+                        setClientCpf(masked);
+                        if (masked.replace(/\D/g, '').length < 14) setClientCnpjInfo(null);
+                      }}
+                      onCnpjFound={(data) => {
+                        setClientCnpjInfo(data);
+                        setClientName(data.legalName);
+                        if (data.phone && !clientPhone.trim()) setClientPhone(data.phone);
+                        setOriginAddress((prev) => ({
+                          ...prev,
+                          cep: prev.cep || data.cep || '',
+                          street: prev.street || data.street || '',
+                          number: prev.number || data.number || '',
+                          complement: prev.complement || data.complement || '',
+                          neighborhood: prev.neighborhood || data.neighborhood || '',
+                          city: prev.city || data.city || '',
+                          state: prev.state || data.state || '',
+                        }));
+                      }}
                     />
                   </div>
                   <div>
@@ -904,6 +1305,16 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
                     />
                   </div>
                 </div>
+
+                <CpfLookupConsentBox
+                  cpf={clientCpf.replace(/\D/g, '').length <= 11 ? clientCpf : ''}
+                  getIdToken={getIdToken}
+                  onResult={(res) => {
+                    if (res.name) setClientName(res.name);
+                  }}
+                />
+
+                <CnpjInfoCard data={clientCnpjInfo} />
               </fieldset>
 
               {/* 2. Endereço de Origem */}
@@ -1104,10 +1515,10 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
                         {field.label}
                       </label>
                       <input
-                        type="number"
-                        step="0.01"
-                        min={0}
-                        value={pricing[field.key]}
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="0,00"
+                        value={pricingInputs[field.key]}
                         onChange={(e) => updatePricingField(field.key, e.target.value)}
                         className="w-full px-3 py-2 text-sm font-mono bg-white border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600 tabular-nums"
                       />
@@ -1129,21 +1540,38 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
                 </div>
               </fieldset>
 
-              <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-neutral-200">
+              {formError && (
+                <div className="px-4 py-3 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{formError}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-neutral-200">
                 <button
                   type="button"
-                  onClick={() => setModalOpen(false)}
-                  className="px-4 py-2 text-xs font-semibold text-neutral-600 hover:bg-neutral-100 rounded-lg"
+                  onClick={() => handleDownloadPdf(buildDraftQuoteFromForm())}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-neutral-300 text-neutral-800 hover:bg-neutral-100 rounded-lg"
                 >
-                  Cancelar
+                  <FileDown className="w-3.5 h-3.5" />
+                  Gerar PDF
                 </button>
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="px-5 py-2.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg disabled:opacity-60"
-                >
-                  {saving ? 'Salvando...' : editing ? 'Atualizar Orçamento' : 'Salvar Orçamento'}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setModalOpen(false)}
+                    className="px-4 py-2 text-xs font-semibold text-neutral-600 hover:bg-neutral-100 rounded-lg"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="px-5 py-2.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg disabled:opacity-60"
+                  >
+                    {saving ? 'Salvando...' : editing ? 'Atualizar Orçamento' : 'Salvar Orçamento'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
@@ -1233,7 +1661,7 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
               <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-neutral-200">
                 <button
                   type="button"
-                  onClick={() => generateMovingQuotePdf(detailQuote, tenant)}
+                  onClick={() => handleDownloadPdf(detailQuote)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-neutral-950 text-white font-semibold rounded-lg"
                 >
                   <FileDown className="w-3.5 h-3.5" />
@@ -1290,11 +1718,21 @@ export const MovingQuotesView: React.FC<MovingQuotesViewProps> = ({
               </div>
             </div>
 
+            {deleteError && (
+              <div className="px-3.5 py-2.5 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{deleteError}</span>
+              </div>
+            )}
+
             <div className="flex justify-end gap-2 pt-2 border-t border-neutral-100">
               <button
                 type="button"
                 disabled={deleting}
-                onClick={() => setDeleteTarget(null)}
+                onClick={() => {
+                  setDeleteError(null);
+                  setDeleteTarget(null);
+                }}
                 className="px-4 py-2 text-xs font-semibold text-neutral-700 hover:bg-neutral-100 rounded-lg"
               >
                 Cancelar

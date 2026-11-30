@@ -89,7 +89,11 @@ service cloud.firestore {
           isActiveTenantMember(tenantId)
           && (
             memberDoc(tenantId).data.role == 'COMPANY_OWNER'
-            || memberDoc(tenantId).data.permissions[moduleKey] == true
+            || (
+              memberDoc(tenantId).data.permissions is map
+              && moduleKey in memberDoc(tenantId).data.permissions
+              && memberDoc(tenantId).data.permissions[moduleKey] == true
+            )
           )
         );
     }
@@ -100,11 +104,16 @@ service cloud.firestore {
           (
             tenantDoc(tenantId).data.status == 'trial'
             && (
-              ('trialEndAt' in tenantDoc(tenantId).data && tenantDoc(tenantId).data.trialEndAt > request.time)
-              || (!('trialEndAt' in tenantDoc(tenantId).data) && tenantDoc(tenantId).data.accessExpiresAt > request.time)
+              ('trialEndAt' in tenantDoc(tenantId).data && tenantDoc(tenantId).data.trialEndAt is timestamp && tenantDoc(tenantId).data.trialEndAt > request.time)
+              || ('accessExpiresAt' in tenantDoc(tenantId).data && tenantDoc(tenantId).data.accessExpiresAt is timestamp && tenantDoc(tenantId).data.accessExpiresAt > request.time)
             )
           )
-          || (tenantDoc(tenantId).data.status == 'active' && tenantDoc(tenantId).data.accessExpiresAt > request.time)
+          || (
+            tenantDoc(tenantId).data.status == 'active'
+            && 'accessExpiresAt' in tenantDoc(tenantId).data
+            && tenantDoc(tenantId).data.accessExpiresAt is timestamp
+            && tenantDoc(tenantId).data.accessExpiresAt > request.time
+          )
         );
     }
 
@@ -287,7 +296,7 @@ service cloud.firestore {
         && data.model is string && data.model.size() >= 1 && data.model.size() <= 80
         && (!('brand' in data) || (data.brand is string && data.brand.size() <= 60))
         && (!('year' in data) || (data.year is number && data.year >= 1950 && data.year <= 2100))
-        && data.type in ['Truck', 'Carreta', 'Bitrem', 'VUC', 'Toco', 'Utilitário']
+        && data.type in ['Truck', 'Carreta', 'Bitrem', 'VUC', 'Toco', 'Utilitário', 'Moto']
         && (!('driverName' in data) || (data.driverName is string && data.driverName.size() <= 100))
         && (!('driverPhone' in data) || (data.driverPhone is string && data.driverPhone.size() <= 32))
         && (!('capacityKg' in data) || (data.capacityKg is number && data.capacityKg >= 0 && data.capacityKg <= 500000))
@@ -959,7 +968,10 @@ service cloud.firestore {
             && hasTenantModulePerm(tenantId, 'quotes')
             && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'clientName', 'clientPhone', 'clientCpf', 'movingDate', 'originAddress', 'destinationAddress', 'details', 'pricing', 'status', 'convertedFreightId', 'convertedFreightCode', 'convertedClientId', 'updatedAt'])
           ));
-        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes'));
+        allow delete: if isVerifiedUser()
+          && isValidId(tenantId) && isValidId(movingQuoteId)
+          && existing().tenantId == tenantId
+          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes')));
       }
 
       match /revenues/{revenueId} {

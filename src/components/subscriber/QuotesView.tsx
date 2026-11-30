@@ -19,8 +19,16 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useAuth } from '../../contexts/AuthContext';
+import { validateCpfOrCnpj, type CnpjLookupResult } from '../../lib/brDocuments';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
 import { buildQuoteWhatsAppUrl, generateQuotePdf } from '../../lib/pdfAndWhatsApp';
+import {
+  CnpjInfoCard,
+  CpfLookupConsentBox,
+  DocumentLookupField,
+  QuickCepField,
+} from '../common/DocumentCepTools';
 import {
   PAYMENT_METHOD_LABELS,
   QUOTE_STATUS_LABELS,
@@ -52,15 +60,21 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   nextFreightNumber,
   onConvertedToFreight,
 }) => {
+  const { getIdToken } = useAuth();
   const [search, setSearch] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Quote | null>(null);
   const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const [code, setCode] = useState('');
   const [clientId, setClientId] = useState('');
   const [clientName, setClientName] = useState('');
+  const [clientDoc, setClientDoc] = useState('');
+  const [clientCnpjInfo, setClientCnpjInfo] = useState<CnpjLookupResult | null>(null);
   const [clientPhone, setClientPhone] = useState('');
+  const [originCep, setOriginCep] = useState('');
+  const [destCep, setDestCep] = useState('');
   const [origin, setOrigin] = useState('');
   const [destination, setDestination] = useState('');
   const [distanceKm, setDistanceKm] = useState('0');
@@ -74,11 +88,16 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   const [notes, setNotes] = useState('');
 
   const openCreate = () => {
+    setFormError(null);
     setEditing(null);
     setCode(`ORC-${new Date().getFullYear()}-${String(quotes.length + 1).padStart(3, '0')}`);
     setClientId('');
     setClientName('');
+    setClientDoc('');
+    setClientCnpjInfo(null);
     setClientPhone('');
+    setOriginCep('');
+    setDestCep('');
     setOrigin('');
     setDestination('');
     setDistanceKm('0');
@@ -94,11 +113,16 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   };
 
   const openEdit = (q: Quote) => {
+    setFormError(null);
     setEditing(q);
     setCode(q.code);
     setClientId(q.clientId || '');
     setClientName(q.clientName);
+    setClientDoc('');
+    setClientCnpjInfo(null);
     setClientPhone(q.clientPhone || '');
+    setOriginCep('');
+    setDestCep('');
     setOrigin(q.origin);
     setDestination(q.destination);
     setDistanceKm(String(q.distanceKm || 0));
@@ -119,12 +143,24 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
     if (found) {
       setClientName(found.name);
       if (found.phone) setClientPhone(found.phone);
+      if (found.document) setClientDoc(found.document);
     }
   };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!clientName.trim() || !origin.trim() || !destination.trim()) return;
+    setFormError(null);
+    if (!clientName.trim() || !origin.trim() || !destination.trim()) {
+      setFormError('Informe o cliente, a origem e o destino.');
+      return;
+    }
+    if (clientDoc.trim()) {
+      const checkDoc = validateCpfOrCnpj(clientDoc);
+      if (!checkDoc.valid) {
+        setFormError(checkDoc.error || 'CPF/CNPJ inválido.');
+        return;
+      }
+    }
     setSaving(true);
     const colPath = `tenants/${tenant.id}/quotes`;
     try {
@@ -389,6 +425,12 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
             </div>
 
             <form onSubmit={handleSave} className="p-6 space-y-4">
+              {formError && (
+                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700">
+                  {formError}
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-neutral-700 mb-1">Código *</label>
@@ -419,6 +461,35 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 </div>
               </div>
 
+              <div className="p-3.5 rounded-xl bg-neutral-50 border border-neutral-200 space-y-3">
+                <DocumentLookupField
+                  mode="cpf_or_cnpj"
+                  label="Consultar Cliente por CPF ou CNPJ (opcional)"
+                  value={clientDoc}
+                  onChangeValue={(masked) => {
+                    setClientDoc(masked);
+                    if (masked.replace(/\D/g, '').length < 14) setClientCnpjInfo(null);
+                  }}
+                  onCnpjFound={(data) => {
+                    setClientCnpjInfo(data);
+                    setClientName(data.legalName);
+                    if (data.phone) setClientPhone(data.phone);
+                    if (data.cep) setOriginCep(data.cep);
+                    if (data.city && data.state && !origin.trim()) {
+                      setOrigin(`${data.city} - ${data.state}`);
+                    }
+                  }}
+                />
+                <CpfLookupConsentBox
+                  cpf={clientDoc.replace(/\D/g, '').length <= 11 ? clientDoc : ''}
+                  getIdToken={getIdToken}
+                  onResult={(res) => {
+                    if (res.name) setClientName(res.name);
+                  }}
+                />
+                <CnpjInfoCard data={clientCnpjInfo} />
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-neutral-700 mb-1">Nome do Cliente *</label>
@@ -443,27 +514,61 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-neutral-700 mb-1">Origem *</label>
-                  <input
-                    type="text"
-                    required
-                    value={origin}
-                    onChange={(e) => setOrigin(e.target.value)}
-                    placeholder="São Paulo - SP"
-                    className="w-full px-3 py-2 text-sm border border-neutral-300 rounded-lg"
+                <div className="space-y-2">
+                  <QuickCepField
+                    label="CEP de Origem (ViaCEP)"
+                    value={originCep}
+                    onChangeValue={setOriginCep}
+                    onAddressFound={(cepData) => {
+                      const label = [
+                        cepData.street,
+                        cepData.neighborhood,
+                        cepData.city && cepData.state ? `${cepData.city} - ${cepData.state}` : cepData.city,
+                      ]
+                        .filter(Boolean)
+                        .join(', ');
+                      if (label) setOrigin(label.slice(0, 120));
+                    }}
                   />
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">Origem *</label>
+                    <input
+                      type="text"
+                      required
+                      value={origin}
+                      onChange={(e) => setOrigin(e.target.value)}
+                      placeholder="São Paulo - SP"
+                      className="w-full px-3 py-2 text-sm border border-neutral-300 rounded-lg"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-neutral-700 mb-1">Destino *</label>
-                  <input
-                    type="text"
-                    required
-                    value={destination}
-                    onChange={(e) => setDestination(e.target.value)}
-                    placeholder="Curitiba - PR"
-                    className="w-full px-3 py-2 text-sm border border-neutral-300 rounded-lg"
+                <div className="space-y-2">
+                  <QuickCepField
+                    label="CEP de Destino (ViaCEP)"
+                    value={destCep}
+                    onChangeValue={setDestCep}
+                    onAddressFound={(cepData) => {
+                      const label = [
+                        cepData.street,
+                        cepData.neighborhood,
+                        cepData.city && cepData.state ? `${cepData.city} - ${cepData.state}` : cepData.city,
+                      ]
+                        .filter(Boolean)
+                        .join(', ');
+                      if (label) setDestination(label.slice(0, 120));
+                    }}
                   />
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">Destino *</label>
+                    <input
+                      type="text"
+                      required
+                      value={destination}
+                      onChange={(e) => setDestination(e.target.value)}
+                      placeholder="Curitiba - PR"
+                      className="w-full px-3 py-2 text-sm border border-neutral-300 rounded-lg"
+                    />
+                  </div>
                 </div>
               </div>
 

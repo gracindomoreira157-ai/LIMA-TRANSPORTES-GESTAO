@@ -4,18 +4,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   buildFreightPayloadFromMovingQuote,
+  buildMovingQuoteWritePayload,
   calculateMovingQuoteSubtotal,
   calculateMovingQuoteTotal,
   computeMovingQuoteDashboardMetrics,
   createEmptyMovingAddress,
   createEmptyMovingDetails,
   createEmptyMovingPricing,
+  diagnoseMovingQuoteAccess,
   filterMovingQuotes,
   findExistingClientMatch,
+  formatMovingQuoteFirestoreError,
+  parseBrazilianNumberInput,
   sanitizeMovingAddress,
   sanitizeMovingDetails,
   sanitizeMovingPricing,
 } from '../src/lib/movingQuotes.ts';
+import {
+  DEFAULT_EMPLOYEE_PERMISSIONS,
+  FULL_COMPANY_PERMISSIONS,
+} from '../src/lib/rbac.ts';
 import {
   buildMovingQuoteWhatsAppUrl,
   generateMovingQuotePdf,
@@ -331,14 +339,321 @@ test('Isolamento multiempresa e Firestore Rules: movingQuotes protegido por tena
   const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf-8');
   assert.match(rules, /match \/movingQuotes\/\{movingQuoteId\}/);
   assert.match(rules, /isValidMovingQuote\(incoming\(\)\)/);
+  assert.match(rules, /memberDoc\(tenantId\)\.data\.permissions is map/);
 
   const movingBlock = rules.slice(
     rules.indexOf('match /movingQuotes/{movingQuoteId}'),
     rules.indexOf('match /revenues/{revenueId}')
   );
+  assert.match(movingBlock, /allow get:/);
+  assert.match(movingBlock, /allow list:/);
+  assert.match(movingBlock, /allow create:/);
+  assert.match(movingBlock, /allow update:/);
+  assert.match(movingBlock, /allow delete:[\s\S]*existing\(\)\.tenantId == tenantId/);
   assert.match(movingBlock, /existing\(\)\.tenantId == tenantId/);
   assert.match(movingBlock, /incoming\(\)\.tenantId == tenantId/);
   assert.match(movingBlock, /isTenantOperational\(tenantId\)/);
   assert.match(movingBlock, /hasTenantModulePerm\(tenantId, 'quotes'\)/);
   assert.equal(movingBlock.includes('isPlatformAdmin'), false);
+  assert.equal(rules.includes('allow read, write: if true'), false);
+});
+
+test('Payload de criação de MovingQuote e PDF funcionam com campos mínimos sem violar Firestore Rules', () => {
+  const tenant = makeSampleTenant();
+  const originAddress = sanitizeMovingAddress({
+    ...createEmptyMovingAddress(),
+    city: 'São Paulo',
+  });
+  const destinationAddress = sanitizeMovingAddress({
+    ...createEmptyMovingAddress(),
+    city: 'Osasco',
+  });
+  const details = sanitizeMovingDetails(createEmptyMovingDetails());
+  const pricing = sanitizeMovingPricing(createEmptyMovingPricing());
+
+  const payload = {
+    tenantId: 'ten_Fj9cKrzLi0P8KxjqM6D6',
+    ownerUid: 'Fj9cKrzLi0P8KxjqM6D6Sh7aDLE2',
+    code: 'MUD-2026-001',
+    clientName: 'Cliente Teste',
+    clientPhone: '',
+    clientCpf: '',
+    movingDate: '2026-11-30',
+    originAddress,
+    destinationAddress,
+    details,
+    pricing,
+    status: 'draft' as const,
+  };
+
+  assert.deepEqual(Object.keys(originAddress).sort(), [
+    'cep',
+    'city',
+    'complement',
+    'floor',
+    'hasElevator',
+    'neighborhood',
+    'number',
+    'propertyType',
+    'state',
+    'street',
+  ]);
+  assert.deepEqual(Object.keys(details).sort(), [
+    'additionalNotes',
+    'bedsCount',
+    'boxesCount',
+    'fridgesCount',
+    'helpersCount',
+    'needsAssembly',
+    'needsDisassembly',
+    'needsPacking',
+    'otherFurniture',
+    'roomsCount',
+    'sofasCount',
+    'tablesChairsCount',
+    'wardrobesCount',
+    'washingMachinesCount',
+  ]);
+  assert.deepEqual(Object.keys(pricing).sort(), [
+    'assemblyDisassembly',
+    'discount',
+    'helpers',
+    'otherCosts',
+    'packing',
+    'stairsFee',
+    'tolls',
+    'totalValue',
+    'transport',
+  ]);
+  assert.ok(payload.code.length >= 2 && payload.code.length <= 32);
+  assert.ok(payload.clientName.length >= 2 && payload.clientName.length <= 120);
+  assert.ok(payload.originAddress.city.length >= 1 && payload.destinationAddress.city.length >= 1);
+
+  const minimalPdf = generateMovingQuotePdf({ id: 'draft', ...payload }, tenant, { save: false });
+  const buf = Buffer.from(minimalPdf.output('arraybuffer'));
+  assert.equal(buf.subarray(0, 5).toString('utf-8'), '%PDF-');
+});
+
+test('Orçamentos de Mudanças: buildMovingQuoteWritePayload aceita formato BR e valida campos obrigatórios', () => {
+  assert.equal(parseBrazilianNumberInput('1.500,75'), 1500.75);
+  assert.equal(parseBrazilianNumberInput('250,5'), 250.5);
+  assert.equal(parseBrazilianNumberInput('R$ 3.200,00'), 3200);
+  assert.equal(parseBrazilianNumberInput(''), 0);
+
+  const valid = buildMovingQuoteWritePayload({
+    code: ' MUD-2026-099 ',
+    clientName: ' Maria Silva ',
+    clientPhone: '',
+    clientCpf: '',
+    movingDate: '',
+    originAddress: { ...createEmptyMovingAddress(), city: 'São Paulo', state: 'sp' },
+    destinationAddress: { ...createEmptyMovingAddress(), city: 'Santos', state: 'SP' },
+    details: createEmptyMovingDetails(),
+    pricing: {
+      ...createEmptyMovingPricing(),
+      transport: parseBrazilianNumberInput('1.800,50'),
+      helpers: parseBrazilianNumberInput('350,00'),
+      discount: parseBrazilianNumberInput('50,50'),
+    },
+    status: 'draft',
+  });
+
+  assert.equal(valid.code, 'MUD-2026-099');
+  assert.equal(valid.clientName, 'Maria Silva');
+  assert.equal(valid.originAddress.street, '');
+  assert.equal(valid.originAddress.state, 'SP');
+  assert.equal(valid.pricing.totalValue, 2100);
+  assert.match(valid.movingDate, /^\d{4}-\d{2}-\d{2}$/);
+
+  assert.throws(
+    () =>
+      buildMovingQuoteWritePayload({
+        code: 'M',
+        clientName: 'Maria Silva',
+        originAddress: { ...createEmptyMovingAddress(), city: 'São Paulo' },
+        destinationAddress: { ...createEmptyMovingAddress(), city: 'Santos' },
+        details: createEmptyMovingDetails(),
+        pricing: createEmptyMovingPricing(),
+        status: 'draft',
+      }),
+    /código válido/i
+  );
+
+  assert.throws(
+    () =>
+      buildMovingQuoteWritePayload({
+        code: 'MUD-01',
+        clientName: 'Maria Silva',
+        originAddress: createEmptyMovingAddress(),
+        destinationAddress: { ...createEmptyMovingAddress(), city: 'Santos' },
+        details: createEmptyMovingDetails(),
+        pricing: createEmptyMovingPricing(),
+        status: 'draft',
+      }),
+    /endereço de origem/i
+  );
+
+  assert.match(
+    formatMovingQuoteFirestoreError({ code: 'permission-denied', message: 'Missing or insufficient permissions.' }),
+    /Sem permissão no Firebase/i
+  );
+  assert.match(
+    formatMovingQuoteFirestoreError({ code: 'unavailable', message: 'Client is offline' }),
+    /Sem conexão/i
+  );
+});
+
+test('Diagnóstico de acesso e mensagens específicas de erro para Orçamentos de Mudanças', () => {
+  const nowMs = Date.UTC(2026, 10, 20, 12, 0, 0);
+  const futureTs = {
+    toMillis: () => nowMs + 10 * 24 * 60 * 60 * 1000,
+    toDate: () => new Date(nowMs + 10 * 24 * 60 * 60 * 1000),
+  } as unknown as NonNullable<Tenant['accessExpiresAt']>;
+  const pastTs = {
+    toMillis: () => nowMs - 24 * 60 * 60 * 1000,
+    toDate: () => new Date(nowMs - 24 * 60 * 60 * 1000),
+  } as unknown as NonNullable<Tenant['trialEndAt']>;
+
+  const operationalTrialTenant: Tenant = {
+    ...makeSampleTenant(),
+    status: 'trial',
+    trialEndAt: pastTs,
+    accessExpiresAt: futureTs,
+  };
+
+  // 1. Não autenticado
+  const unauth = diagnoseMovingQuoteAccess({
+    isAuthenticated: false,
+    emailVerified: false,
+    uid: null,
+    role: 'COMPANY_OWNER',
+    userTenantId: 'ten_lima_demo',
+    tenant: operationalTrialTenant,
+    member: null,
+    nowMs,
+  });
+  assert.equal(unauth.allowed, false);
+  assert.equal(unauth.category, 'auth');
+
+  // 2. E-mail não verificado
+  const unverified = diagnoseMovingQuoteAccess({
+    isAuthenticated: true,
+    emailVerified: false,
+    uid: 'owner_123',
+    role: 'COMPANY_OWNER',
+    userTenantId: 'ten_lima_demo',
+    tenant: operationalTrialTenant,
+    member: null,
+    nowMs,
+  });
+  assert.equal(unverified.allowed, false);
+  assert.equal(unverified.category, 'auth');
+
+  // 3. Usuário pertence a outra empresa (isolamento multiempresa)
+  const crossTenant = diagnoseMovingQuoteAccess({
+    isAuthenticated: true,
+    emailVerified: true,
+    uid: 'other_user',
+    role: 'COMPANY_OWNER',
+    userTenantId: 'ten_other',
+    tenant: operationalTrialTenant,
+    member: null,
+    nowMs,
+  });
+  assert.equal(crossTenant.allowed, false);
+  assert.equal(crossTenant.category, 'tenant');
+
+  // 4. Empresa sem timestamps no servidor (ex: documento antigo sem accessExpiresAt/trialEndAt)
+  const missingServerTs = diagnoseMovingQuoteAccess({
+    isAuthenticated: true,
+    emailVerified: true,
+    uid: 'owner_123',
+    role: 'COMPANY_OWNER',
+    userTenantId: 'ten_lima_demo',
+    tenant: makeSampleTenant(),
+    member: null,
+    nowMs,
+  });
+  assert.equal(missingServerTs.allowed, false);
+  assert.equal(missingServerTs.category, 'subscription');
+
+  // 5. Colaborador sem permissão no módulo quotes
+  const empNoQuotes = diagnoseMovingQuoteAccess({
+    isAuthenticated: true,
+    emailVerified: true,
+    uid: 'emp_1',
+    role: 'EMPLOYEE',
+    userTenantId: 'ten_lima_demo',
+    tenant: operationalTrialTenant,
+    member: {
+      uid: 'emp_1',
+      tenantId: 'ten_lima_demo',
+      email: 'emp@lima.com',
+      displayName: 'Operador',
+      role: 'EMPLOYEE',
+      permissions: { ...DEFAULT_EMPLOYEE_PERMISSIONS, quotes: false },
+      active: true,
+    },
+    nowMs,
+  });
+  assert.equal(empNoQuotes.allowed, false);
+  assert.equal(empNoQuotes.category, 'permission');
+
+  // 6. Proprietário em período de teste prorrogado via accessExpiresAt passa
+  const ownerOk = diagnoseMovingQuoteAccess({
+    isAuthenticated: true,
+    emailVerified: true,
+    uid: 'owner_123',
+    role: 'COMPANY_OWNER',
+    userTenantId: 'ten_lima_demo',
+    tenant: operationalTrialTenant,
+    member: {
+      uid: 'owner_123',
+      tenantId: 'ten_lima_demo',
+      email: 'contato@limatransportes.com.br',
+      displayName: 'Proprietário',
+      role: 'COMPANY_OWNER',
+      permissions: { ...FULL_COMPANY_PERMISSIONS },
+      active: true,
+    },
+    nowMs,
+  });
+  assert.equal(ownerOk.allowed, true);
+
+  // Mensagens contextuais do formatMovingQuoteFirestoreError
+  assert.match(
+    formatMovingQuoteFirestoreError(
+      { code: 'unauthenticated', message: 'Request had invalid authentication credentials' }
+    ),
+    /sessão de login expirou/i
+  );
+  assert.match(
+    formatMovingQuoteFirestoreError(
+      { code: 'permission-denied', message: 'Missing or insufficient permissions.' },
+      { subscriptionBlocked: true, subscriptionReason: 'Plano vencido' }
+    ),
+    /Assinatura ou período de teste inativo/i
+  );
+  assert.match(
+    formatMovingQuoteFirestoreError(
+      { code: 'permission-denied', message: 'Missing or insufficient permissions.' },
+      { hasServerTimestamps: false }
+    ),
+    /não possui data de validade válida no servidor/i
+  );
+  assert.match(
+    formatMovingQuoteFirestoreError(
+      { code: 'permission-denied', message: 'Missing or insufficient permissions.' },
+      { hasModuleAccess: false }
+    ),
+    /módulo de Orçamentos/i
+  );
+  assert.match(
+    formatMovingQuoteFirestoreError({ code: 'not-found', message: 'No document to update' }),
+    /não foi encontrado/i
+  );
+  assert.match(
+    formatMovingQuoteFirestoreError({ code: 'invalid-argument', message: 'Invalid field value' }),
+    /formato ou tamanho inválido/i
+  );
 });

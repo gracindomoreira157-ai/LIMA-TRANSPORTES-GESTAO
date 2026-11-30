@@ -114,13 +114,26 @@ export function hasCompanyModuleAccess(params: {
   userTenantId: string;
   targetTenantId: string;
   module: CompanyModuleKey;
+  currentUid?: string;
+  tenantOwnerUid?: string;
 }): boolean {
-  const { role, member, userTenantId, targetTenantId, module } = params;
+  const { role, member, userTenantId, targetTenantId, module, currentUid, tenantOwnerUid } = params;
   if (role === 'SUPER_ADMIN') return true;
   if (role === 'PLATFORM_ADMIN') return false;
-  if (!userTenantId || userTenantId !== targetTenantId) return false;
+  if (!targetTenantId || !userTenantId || userTenantId !== targetTenantId) return false;
 
-  if (role === 'COMPANY_OWNER') return true;
+  if (role === 'COMPANY_OWNER') {
+    if (currentUid && tenantOwnerUid) {
+      if (currentUid === tenantOwnerUid) return true;
+      return Boolean(
+        member &&
+          member.active &&
+          member.tenantId === targetTenantId &&
+          (member.role === 'COMPANY_OWNER' || member.permissions?.[module])
+      );
+    }
+    return true;
+  }
   if (!member || !member.active || member.tenantId !== targetTenantId) return false;
 
   return Boolean(member.permissions?.[module]);
@@ -133,11 +146,26 @@ export interface SubscriptionEvaluation {
   daysRemaining: number;
 }
 
+export function hasServerSubscriptionTimestamps(
+  tenant: Pick<Tenant, 'status' | 'trialEndAt' | 'accessExpiresAt'> | null | undefined
+): boolean {
+  if (!tenant) return false;
+  const hasTrialTs = Boolean(
+    tenant.trialEndAt && typeof tenant.trialEndAt.toMillis === 'function'
+  );
+  const hasAccessTs = Boolean(
+    tenant.accessExpiresAt && typeof tenant.accessExpiresAt.toMillis === 'function'
+  );
+  if (tenant.status === 'trial') return hasTrialTs || hasAccessTs;
+  if (tenant.status === 'active') return hasAccessTs;
+  return false;
+}
+
 export function evaluateTenantSubscription(
-  tenant: Pick<
+  tenant: (Pick<
     Tenant,
     'status' | 'trialEndAt' | 'accessExpiresAt' | 'blockedReason' | 'currentPeriodEnd'
-  > | null,
+  > & { trialEndsAt?: string }) | null,
   nowMs: number = Date.now()
 ): SubscriptionEvaluation {
   if (!tenant) {
@@ -178,14 +206,24 @@ export function evaluateTenantSubscription(
     };
   }
 
+  const readTimestampMs = (ts?: { toMillis?: () => number } | null): number => {
+    if (ts && typeof ts.toMillis === 'function') {
+      return ts.toMillis();
+    }
+    return 0;
+  };
+
   if (tenant.status === 'trial') {
-    const trialEndMs = tenant.trialEndAt
-      ? tenant.trialEndAt.toMillis()
-      : tenant.accessExpiresAt
-      ? tenant.accessExpiresAt.toMillis()
-      : 0;
+    let trialEndMs = Math.max(
+      readTimestampMs(tenant.trialEndAt),
+      readTimestampMs(tenant.accessExpiresAt)
+    );
+    if (trialEndMs <= 0 && tenant.trialEndsAt) {
+      const parsed = Date.parse(`${tenant.trialEndsAt.slice(0, 10)}T23:59:59Z`);
+      if (Number.isFinite(parsed)) trialEndMs = parsed;
+    }
     const diffMs = trialEndMs - nowMs;
-    if (trialEndMs > 0 && diffMs <= 0) {
+    if (trialEndMs <= 0 || diffMs <= 0) {
       return {
         isOperational: false,
         isBlocked: true,
@@ -204,8 +242,12 @@ export function evaluateTenantSubscription(
   }
 
   // status === 'active'
-  const activeEndMs = tenant.accessExpiresAt ? tenant.accessExpiresAt.toMillis() : 0;
-  if (activeEndMs > 0 && activeEndMs <= nowMs) {
+  let activeEndMs = readTimestampMs(tenant.accessExpiresAt);
+  if (activeEndMs <= 0 && tenant.currentPeriodEnd) {
+    const parsed = Date.parse(`${tenant.currentPeriodEnd.slice(0, 10)}T23:59:59Z`);
+    if (Number.isFinite(parsed)) activeEndMs = parsed;
+  }
+  if (activeEndMs <= 0 || activeEndMs <= nowMs) {
     return {
       isOperational: false,
       isBlocked: true,
@@ -215,8 +257,7 @@ export function evaluateTenantSubscription(
     };
   }
 
-  const daysRemaining =
-    activeEndMs > 0 ? Math.max(0, Math.ceil((activeEndMs - nowMs) / (24 * 60 * 60 * 1000))) : 30;
+  const daysRemaining = Math.max(0, Math.ceil((activeEndMs - nowMs) / (24 * 60 * 60 * 1000)));
   return {
     isOperational: true,
     isBlocked: false,

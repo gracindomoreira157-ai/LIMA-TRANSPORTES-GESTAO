@@ -383,8 +383,14 @@ export const SuperadminPanel: React.FC = () => {
       updatedAt: serverTimestamp(),
     };
     if (newExpiryDate) {
-      payload.currentPeriodEnd = newExpiryDate.toISOString().slice(0, 10);
-      payload.accessExpiresAt = Timestamp.fromDate(newExpiryDate);
+      const isoDate = newExpiryDate.toISOString().slice(0, 10);
+      const expiryTs = Timestamp.fromDate(newExpiryDate);
+      payload.currentPeriodEnd = isoDate;
+      payload.accessExpiresAt = expiryTs;
+      if (nextStatus === 'trial') {
+        payload.trialEndAt = expiryTs;
+        payload.trialEndsAt = isoDate;
+      }
     }
     try {
       await updateDoc(doc(db, 'tenants', t.id), payload);

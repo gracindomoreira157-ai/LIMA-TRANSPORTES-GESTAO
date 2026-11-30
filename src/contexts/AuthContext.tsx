@@ -312,7 +312,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     void (async () => {
       try {
         // Ensure Firestore SDK holds a token with the latest email_verified claim
-        await activeUser.getIdToken();
+        const tokenRes = await activeUser.getIdTokenResult();
+        if (!tokenRes.claims.email_verified) {
+          await activeUser.getIdToken(true);
+        }
       } catch {
         // Proceed with current session token if refresh is offline
       }
@@ -490,9 +493,59 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const uid = activeUser.uid;
     const unsubs: (() => void)[] = [];
 
+    let healedOwnerDocs = false;
+    let currentTenantOwnerUid = '';
+
+    async function ensureOwnerMemberAndUserIfNeeded(loadedTenant: Tenant) {
+      if (healedOwnerDocs || loadedTenant.ownerUid !== uid) return;
+      healedOwnerDocs = true;
+      const userEmail = (activeUser.email || loadedTenant.ownerEmail || '').trim().toLowerCase();
+      const rawDisplay = (activeUser.displayName || loadedTenant.companyName || 'Proprietário').trim();
+      const displayName = (rawDisplay.length >= 2 ? rawDisplay : 'Proprietário').slice(0, 100);
+
+      try {
+        const memberRef = doc(db, 'tenants', tid, 'members', uid);
+        const memberSnap = await getDoc(memberRef);
+        if (!memberSnap.exists()) {
+          await setDoc(memberRef, {
+            uid,
+            tenantId: tid,
+            email: userEmail,
+            displayName,
+            role: 'COMPANY_OWNER',
+            permissions: FULL_COMPANY_PERMISSIONS,
+            active: true,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        const userRef = doc(db, 'users', uid);
+        const userSnap = await getDoc(userRef);
+        if (!userSnap.exists()) {
+          await setDoc(userRef, {
+            uid,
+            email: userEmail,
+            displayName,
+            phone: loadedTenant.phone || '',
+            role: 'COMPANY_OWNER',
+            tenantId: tid,
+            active: true,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch {
+        // Non-fatal: tenant owner still passes isTenantOwner() in rules
+      }
+    }
+
     void (async () => {
       try {
-        await activeUser.getIdToken();
+        const tokenRes = await activeUser.getIdTokenResult();
+        if (!tokenRes.claims.email_verified) {
+          await activeUser.getIdToken(true);
+        }
       } catch {
         // Proceed if cached token is valid
       }
@@ -504,8 +557,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           (snap) => {
             if (cancelled) return;
             if (snap.exists()) {
-              setTenant(snap.data() as Tenant);
+              const loadedTenant = snap.data() as Tenant;
+              currentTenantOwnerUid = loadedTenant.ownerUid || '';
+              setTenant(loadedTenant);
               setNeedsOnboarding(false);
+              if (currentTenantOwnerUid === uid) {
+                void ensureOwnerMemberAndUserIfNeeded(loadedTenant);
+              }
             } else {
               setTenant(null);
               setNeedsOnboarding(true);
@@ -550,7 +608,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     ? 'SUPER_ADMIN'
     : platformAdminDoc?.active
     ? 'PLATFORM_ADMIN'
-    : userProfile?.role || 'COMPANY_OWNER';
+    : userProfile?.role || tenantMember?.role || 'COMPANY_OWNER';
 
   const isPlatformConsoleUser =
     Boolean(firebaseUser?.emailVerified) && canAccessPlatformConsole(effectiveRole);

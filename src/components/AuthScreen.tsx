@@ -14,6 +14,8 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { validateCpfOrCnpj, type CnpjLookupResult } from '../lib/brDocuments';
+import { CnpjInfoCard, DocumentLookupField, QuickCepField } from './common/DocumentCepTools';
 import { ROLE_LABELS, formatBRL, type PlanId } from '../types/domain';
 
 export type AuthScreenViewMode = 'login' | 'cadastro' | 'verify_email' | 'pending_invites';
@@ -54,6 +56,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ viewMode, onNavigate }) 
   // Onboarding form state (only rendered on /cadastro or /criar-conta)
   const [companyName, setCompanyName] = useState('');
   const [cnpj, setCnpj] = useState('');
+  const [companyCep, setCompanyCep] = useState('');
+  const [cnpjInfo, setCnpjInfo] = useState<CnpjLookupResult | null>(null);
   const [phone, setPhone] = useState('');
   const [city, setCity] = useState('');
   const [stateUf, setStateUf] = useState('');
@@ -326,6 +330,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ viewMode, onNavigate }) 
                     setLocalError('Informe o nome da transportadora.');
                     return;
                   }
+                  const cnpjCheck = validateCpfOrCnpj(cnpj);
+                  if (cnpj.trim() && !cnpjCheck.valid) {
+                    setLocalError(cnpjCheck.error || 'CNPJ inválido. Verifique os dígitos.');
+                    return;
+                  }
                   setSubmitting(true);
                   setLocalError(null);
                   try {
@@ -348,6 +357,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ viewMode, onNavigate }) 
               >
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="sm:col-span-2">
+                    <DocumentLookupField
+                      mode="cnpj"
+                      label="CNPJ (consulta automática na Receita Federal)"
+                      value={cnpj}
+                      onChangeValue={(masked) => {
+                        setCnpj(masked);
+                        if (masked.replace(/\D/g, '').length < 14) setCnpjInfo(null);
+                      }}
+                      onCnpjFound={(data) => {
+                        setCnpjInfo(data);
+                        setCompanyName(data.legalName);
+                        if (data.phone) setPhone(data.phone);
+                        if (data.city) setCity(data.city);
+                        if (data.state) setStateUf(data.state);
+                        if (data.cep) setCompanyCep(data.cep);
+                      }}
+                    />
+                  </div>
+
+                  {cnpjInfo && (
+                    <div className="sm:col-span-2">
+                      <CnpjInfoCard data={cnpjInfo} />
+                    </div>
+                  )}
+
+                  <div className="sm:col-span-2">
                     <label className="block text-xs font-medium text-neutral-700 mb-1.5">
                       Razão Social / Nome da Transportadora *
                     </label>
@@ -362,13 +397,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ viewMode, onNavigate }) 
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-neutral-700 mb-1.5">CNPJ</label>
-                    <input
-                      type="text"
-                      value={cnpj}
-                      onChange={(e) => setCnpj(e.target.value)}
-                      placeholder="00.000.000/0001-00"
-                      className="w-full px-3.5 py-2.5 text-sm font-mono border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    <QuickCepField
+                      label="CEP (opcional)"
+                      value={companyCep}
+                      onChangeValue={setCompanyCep}
+                      onAddressFound={(cepData) => {
+                        if (cepData.city) setCity(cepData.city);
+                        if (cepData.state) setStateUf(cepData.state);
+                      }}
                     />
                   </div>
 

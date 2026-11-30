@@ -20,6 +20,8 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
+import { validateCpfOrCnpj, type CnpjLookupResult } from '../../lib/brDocuments';
+import { CnpjInfoCard, DocumentLookupField, QuickCepField } from '../common/DocumentCepTools';
 import {
   PAYMENT_METHOD_LABELS,
   TENANT_STATUS_LABELS,
@@ -72,11 +74,14 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
   // Company profile form
   const [companyName, setCompanyName] = useState(tenant.companyName);
   const [cnpj, setCnpj] = useState(tenant.cnpj || '');
+  const [companyCep, setCompanyCep] = useState('');
+  const [cnpjInfo, setCnpjInfo] = useState<CnpjLookupResult | null>(null);
   const [phone, setPhone] = useState(tenant.phone || '');
   const [city, setCity] = useState(tenant.city || '');
   const [stateUf, setStateUf] = useState(tenant.state || '');
   const [savingCompany, setSavingCompany] = useState(false);
   const [companySaved, setCompanySaved] = useState(false);
+  const [companyError, setCompanyError] = useState<string | null>(null);
 
   useEffect(() => {
     fetch('/api/health')
@@ -244,9 +249,18 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
 
   const handleUpdateCompany = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (companyName.trim().length < 2) return;
-    setSavingCompany(true);
+    setCompanyError(null);
     setCompanySaved(false);
+    if (companyName.trim().length < 2) {
+      setCompanyError('Informe a razão social da empresa.');
+      return;
+    }
+    const cnpjCheck = validateCpfOrCnpj(cnpj);
+    if (cnpj.trim() && !cnpjCheck.valid) {
+      setCompanyError(cnpjCheck.error || 'CNPJ inválido.');
+      return;
+    }
+    setSavingCompany(true);
     try {
       await updateDoc(doc(db, 'tenants', tenant.id), {
         companyName: companyName.trim().slice(0, 120),
@@ -629,7 +643,32 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
               Dados atualizados com sucesso. Estes dados aparecem no cabeçalho dos PDFs de orçamento e frete.
             </div>
           )}
+          {companyError && (
+            <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+              {companyError}
+            </div>
+          )}
           <form onSubmit={handleUpdateCompany} className="space-y-4">
+            <DocumentLookupField
+              mode="cnpj"
+              label="CNPJ (consulta automática)"
+              value={cnpj}
+              onChangeValue={(masked) => {
+                setCnpj(masked);
+                if (masked.replace(/\D/g, '').length < 14) setCnpjInfo(null);
+              }}
+              onCnpjFound={(data) => {
+                setCnpjInfo(data);
+                setCompanyName(data.legalName);
+                if (data.phone) setPhone(data.phone);
+                if (data.city) setCity(data.city);
+                if (data.state) setStateUf(data.state);
+                if (data.cep) setCompanyCep(data.cep);
+              }}
+            />
+
+            <CnpjInfoCard data={cnpjInfo} />
+
             <div>
               <label className="block text-xs font-medium text-neutral-700 mb-1">Razão Social *</label>
               <input
@@ -640,16 +679,17 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
                 className="w-full px-3 py-2 text-sm border border-neutral-300 rounded-lg"
               />
             </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-neutral-700 mb-1">CNPJ</label>
-                <input
-                  type="text"
-                  value={cnpj}
-                  onChange={(e) => setCnpj(e.target.value)}
-                  className="w-full px-3 py-2 text-sm font-mono border border-neutral-300 rounded-lg"
-                />
-              </div>
+              <QuickCepField
+                label="CEP (ViaCEP)"
+                value={companyCep}
+                onChangeValue={setCompanyCep}
+                onAddressFound={(cepData) => {
+                  if (cepData.city) setCity(cepData.city);
+                  if (cepData.state) setStateUf(cepData.state);
+                }}
+              />
               <div>
                 <label className="block text-xs font-medium text-neutral-700 mb-1">Telefone</label>
                 <input

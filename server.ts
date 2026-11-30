@@ -10,6 +10,17 @@ import { initializeApp, getApps, getApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { getFirestore, Timestamp } from 'firebase-admin/firestore';
+import { formatCepMask, normalizeCepDigits, type CepLookupResult } from './src/lib/cep';
+import {
+  formatCnpjMask,
+  formatCpfMask,
+  isValidCnpj,
+  isValidCpf,
+  normalizeCnpjDigits,
+  normalizeCpfDigits,
+  type CnpjLookupResult,
+  type CpfLookupResult,
+} from './src/lib/brDocuments';
 
 export const SUPERADMIN_EMAIL =
   (process.env.SUPERADMIN_EMAIL || 'gracindomoreira157@gmail.com').trim().toLowerCase();
@@ -234,18 +245,459 @@ async function trySyncTenantInFirestore(
   }
 }
 
+interface ViaCepResponse {
+  cep?: string;
+  logradouro?: string;
+  complemento?: string;
+  bairro?: string;
+  localidade?: string;
+  uf?: string;
+  erro?: boolean | string;
+}
+
+interface BrasilApiCepResponse {
+  cep?: string;
+  street?: string;
+  neighborhood?: string;
+  city?: string;
+  state?: string;
+}
+
+export async function lookupCepAddress(
+  rawCep: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ status: number; data?: CepLookupResult; error?: string }> {
+  const digits = normalizeCepDigits(rawCep);
+  if (digits.length !== 8) {
+    return { status: 400, error: 'CEP inválido. Informe 8 dígitos.' };
+  }
+
+  let providerFailed = false;
+
+  // Primary: ViaCEP
+  try {
+    const res = await fetchImpl(`https://viacep.com.br/ws/${digits}/json/`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as ViaCepResponse;
+      if (json.erro === true || json.erro === 'true') {
+        return { status: 404, error: 'CEP não encontrado.' };
+      }
+      if (json.localidade) {
+        return {
+          status: 200,
+          data: {
+            cep: formatCepMask(json.cep || digits),
+            street: (json.logradouro || '').trim(),
+            complement: (json.complemento || '').trim(),
+            neighborhood: (json.bairro || '').trim(),
+            city: (json.localidade || '').trim(),
+            state: (json.uf || '').trim().toUpperCase().slice(0, 2),
+            provider: 'viacep',
+          },
+        };
+      }
+    } else if (res.status === 400 || res.status === 404) {
+      return { status: 404, error: 'CEP não encontrado.' };
+    } else {
+      providerFailed = true;
+    }
+  } catch {
+    providerFailed = true;
+  }
+
+  // Fallback: BrasilAPI
+  try {
+    const res = await fetchImpl(`https://brasilapi.com.br/api/cep/v1/${digits}`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as BrasilApiCepResponse;
+      if (json.city) {
+        return {
+          status: 200,
+          data: {
+            cep: formatCepMask(json.cep || digits),
+            street: (json.street || '').trim(),
+            complement: '',
+            neighborhood: (json.neighborhood || '').trim(),
+            city: (json.city || '').trim(),
+            state: (json.state || '').trim().toUpperCase().slice(0, 2),
+            provider: 'brasilapi',
+          },
+        };
+      }
+    } else if (res.status === 404) {
+      return { status: 404, error: 'CEP não encontrado.' };
+    }
+  } catch {
+    providerFailed = true;
+  }
+
+  return {
+    status: providerFailed ? 502 : 404,
+    error: providerFailed
+      ? 'Serviço de busca de CEP temporariamente indisponível. Preencha o endereço manualmente.'
+      : 'CEP não encontrado.',
+  };
+}
+
+interface BrasilApiCnpjResponse {
+  cnpj?: string;
+  razao_social?: string;
+  nome_fantasia?: string;
+  descricao_situacao_cadastral?: string;
+  ddd_telefone_1?: string;
+  ddd_telefone_2?: string;
+  email?: string | null;
+  cep?: string;
+  descricao_tipo_de_logradouro?: string;
+  logradouro?: string;
+  numero?: string;
+  complemento?: string;
+  bairro?: string;
+  municipio?: string;
+  uf?: string;
+  cnae_fiscal?: number | string;
+  cnae_fiscal_descricao?: string;
+}
+
+function formatBrPhoneFromDdd(raw?: string | null): string {
+  const digits = (raw || '').replace(/\D/g, '');
+  if (digits.length === 10) {
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+  }
+  if (digits.length === 11) {
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+  }
+  return (raw || '').trim();
+}
+
+export async function lookupCnpjData(
+  rawCnpj: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ status: number; data?: CnpjLookupResult; error?: string }> {
+  const digits = normalizeCnpjDigits(rawCnpj);
+  if (!isValidCnpj(digits)) {
+    return {
+      status: 400,
+      error: 'CNPJ inválido. Verifique os 14 dígitos e os dígitos verificadores.',
+    };
+  }
+
+  try {
+    const res = await fetchImpl(`https://brasilapi.com.br/api/cnpj/v1/${digits}`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (res.status === 404 || res.status === 400) {
+      return { status: 404, error: 'CNPJ não encontrado na base da Receita Federal.' };
+    }
+    if (res.status === 429) {
+      return {
+        status: 429,
+        error: 'Limite temporário de consultas na BrasilAPI atingido. Aguarde alguns segundos e tente novamente.',
+      };
+    }
+    if (!res.ok) {
+      return {
+        status: 502,
+        error: 'Serviço da BrasilAPI temporariamente indisponível. Preencha os dados manualmente.',
+      };
+    }
+
+    const json = (await res.json()) as BrasilApiCnpjResponse;
+    const legalName = (json.razao_social || '').trim();
+    if (!legalName) {
+      return { status: 404, error: 'CNPJ sem razão social disponível na base consultada.' };
+    }
+
+    const streetPrefix = (json.descricao_tipo_de_logradouro || '').trim();
+    const streetName = (json.logradouro || '').trim();
+    const fullStreet =
+      streetPrefix && streetName && !streetName.toUpperCase().startsWith(streetPrefix.toUpperCase())
+        ? `${streetPrefix} ${streetName}`.trim()
+        : streetName;
+
+    const cnaeCode = json.cnae_fiscal ? String(json.cnae_fiscal).trim() : '';
+    const cnaeDesc = (json.cnae_fiscal_descricao || '').trim();
+    const primaryCnae = cnaeCode && cnaeDesc ? `${cnaeCode} - ${cnaeDesc}` : cnaeDesc || cnaeCode;
+
+    const rawPhone = (json.ddd_telefone_1 || json.ddd_telefone_2 || '').trim();
+    const cepDigits = normalizeCepDigits(json.cep || '');
+
+    return {
+      status: 200,
+      data: {
+        cnpj: formatCnpjMask(json.cnpj || digits),
+        legalName,
+        tradeName: (json.nome_fantasia || '').trim(),
+        registrationStatus: (json.descricao_situacao_cadastral || '').trim(),
+        phone: formatBrPhoneFromDdd(rawPhone),
+        email: (json.email || '').trim().toLowerCase(),
+        cep: cepDigits.length === 8 ? formatCepMask(cepDigits) : '',
+        street: fullStreet,
+        number: (json.numero || '').trim(),
+        complement: (json.complemento || '').trim(),
+        neighborhood: (json.bairro || '').trim(),
+        city: (json.municipio || '').trim(),
+        state: (json.uf || '').trim().toUpperCase().slice(0, 2),
+        primaryCnae,
+        provider: 'brasilapi',
+      },
+    };
+  } catch {
+    return {
+      status: 502,
+      error: 'Serviço da BrasilAPI temporariamente indisponível. Você pode preencher manualmente.',
+    };
+  }
+}
+
+export function isSafeHttpsEndpoint(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      host.startsWith('169.254.')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function lookupAuthorizedCpf(
+  params: {
+    cpf: string;
+    birthDate?: string;
+    lgpdConsent: boolean;
+    requestedByUid?: string;
+  },
+  fetchImpl: typeof fetch = fetch,
+  envConfig?: {
+    cloudFunctionUrl?: string;
+    cloudFunctionSecret?: string;
+    apiUrl?: string;
+    apiToken?: string;
+  }
+): Promise<{ status: number; data?: CpfLookupResult; error?: string }> {
+  const digits = normalizeCpfDigits(params.cpf);
+  if (!isValidCpf(digits)) {
+    return {
+      status: 400,
+      error: 'CPF inválido. Os dígitos verificadores não conferem.',
+    };
+  }
+  if (!params.lgpdConsent) {
+    return {
+      status: 400,
+      error: 'Autorização do titular (LGPD) obrigatória para validar ou consultar CPF.',
+    };
+  }
+
+  const formattedCpf = formatCpfMask(digits);
+  const cloudFnUrl = (envConfig?.cloudFunctionUrl ?? process.env.CPF_CLOUD_FUNCTION_URL ?? '').trim();
+  const cloudFnSecret = (envConfig?.cloudFunctionSecret ?? process.env.CPF_CLOUD_FUNCTION_SECRET ?? '').trim();
+  const apiUrl = (envConfig?.apiUrl ?? process.env.CPF_API_URL ?? '').trim();
+  const apiToken = (envConfig?.apiToken ?? process.env.CPF_API_TOKEN ?? '').trim();
+
+  const targetUrl = cloudFnUrl || apiUrl;
+  const targetToken = cloudFnUrl ? cloudFnSecret : apiToken;
+
+  if (!targetUrl) {
+    return {
+      status: 200,
+      data: {
+        valid: true,
+        configured: false,
+        authorizedConsultationAvailable: false,
+        cpf: formattedCpf,
+        message:
+          'CPF matematicamente válido (dígitos verificadores conferem). Nenhuma API oficial de consulta cadastral está configurada no servidor; preencha o nome manualmente.',
+      },
+    };
+  }
+
+  if (!isSafeHttpsEndpoint(targetUrl)) {
+    return {
+      status: 500,
+      error: 'Endpoint de consulta de CPF configurado de forma inválida (HTTPS externo obrigatório).',
+    };
+  }
+
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (targetToken) {
+      headers.Authorization = `Bearer ${targetToken}`;
+    }
+
+    const res = await fetchImpl(targetUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        cpf: digits,
+        birthDate: (params.birthDate || '').trim() || undefined,
+        lgpdConsent: true,
+        requestedByUid: params.requestedByUid || undefined,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (res.status === 404) {
+      return {
+        status: 404,
+        error: 'CPF não localizado na base cadastral autorizada.',
+      };
+    }
+    if (res.status === 429) {
+      return {
+        status: 429,
+        error: 'Limite de consultas cadastrais atingido. Tente novamente em instantes.',
+      };
+    }
+    if (!res.ok) {
+      return {
+        status: 502,
+        error: 'Serviço autorizado de consulta de CPF indisponível no momento.',
+      };
+    }
+
+    const json = (await res.json()) as {
+      name?: string;
+      nome?: string;
+      birthDate?: string;
+      dataNascimento?: string;
+      data_nascimento?: string;
+    };
+
+    const resolvedName = (json.name || json.nome || '').trim();
+    const resolvedBirthDate = (json.birthDate || json.dataNascimento || json.data_nascimento || '').trim();
+
+    return {
+      status: 200,
+      data: {
+        valid: true,
+        configured: true,
+        authorizedConsultationAvailable: true,
+        cpf: formattedCpf,
+        name: resolvedName || undefined,
+        birthDate: resolvedBirthDate || undefined,
+        message: resolvedName
+          ? 'CPF validado e dados cadastrais obtidos mediante consulta autorizada (LGPD).'
+          : 'CPF validado na integração autorizada.',
+      },
+    };
+  } catch {
+    return {
+      status: 502,
+      error: 'Não foi possível conectar ao serviço autorizado de consulta de CPF.',
+    };
+  }
+}
+
+function createSlidingWindowRateLimiter(maxRequests: number, windowMs: number) {
+  const hits = new Map<string, number[]>();
+  return (req: Request, res: Response, next: NextFunction) => {
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const recent = (hits.get(key) || []).filter((ts) => ts > cutoff);
+    if (recent.length >= maxRequests) {
+      res.status(429).json({
+        error: 'Muitas consultas em sequência. Aguarde alguns segundos antes de tentar novamente.',
+      });
+      return;
+    }
+    recent.push(now);
+    hits.set(key, recent);
+    if (hits.size > 1000) {
+      for (const [k, list] of hits.entries()) {
+        if (list.every((ts) => ts <= cutoff)) hits.delete(k);
+      }
+    }
+    next();
+  };
+}
+
 export function createApiApp(): Express {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '1mb' }));
+  const lookupRateLimit = createSlidingWindowRateLimiter(45, 60_000);
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       mercadopagoConfigured: Boolean(process.env.MERCADOPAGO_ACCESS_TOKEN),
       webhookSecretConfigured: Boolean(process.env.MERCADOPAGO_WEBHOOK_SECRET),
+      cpfConsultationConfigured: Boolean(
+        process.env.CPF_CLOUD_FUNCTION_URL || process.env.CPF_API_URL
+      ),
       superadminConfigured: Boolean(SUPERADMIN_EMAIL),
     });
+  });
+
+  // CEP lookup API (ViaCEP + BrasilAPI fallback)
+  app.get('/api/cep/:cep', lookupRateLimit, async (req, res) => {
+    const result = await lookupCepAddress(req.params.cep || '');
+    if (result.status === 200 && result.data) {
+      res.json(result.data);
+      return;
+    }
+    res.status(result.status).json({ error: result.error || 'CEP não encontrado.' });
+  });
+
+  // CNPJ lookup API (BrasilAPI)
+  app.get('/api/cnpj/:cnpj', lookupRateLimit, async (req, res) => {
+    const result = await lookupCnpjData(req.params.cnpj || '');
+    if (result.status === 200 && result.data) {
+      res.json(result.data);
+      return;
+    }
+    res.status(result.status).json({ error: result.error || 'CNPJ não encontrado.' });
+  });
+
+  // CPF check-digit validation + optional backend/Cloud Function authorized lookup (LGPD)
+  app.post('/api/cpf/lookup', lookupRateLimit, verifyFirebaseUser, async (req: AuthenticatedRequest, res) => {
+    const body = req.body as {
+      cpf?: unknown;
+      birthDate?: unknown;
+      lgpdConsent?: unknown;
+    };
+
+    const result = await lookupAuthorizedCpf({
+      cpf: typeof body.cpf === 'string' ? body.cpf : '',
+      birthDate: typeof body.birthDate === 'string' ? body.birthDate : undefined,
+      lgpdConsent: body.lgpdConsent === true,
+      requestedByUid: req.user?.uid,
+    });
+
+    if (result.status === 200 && result.data) {
+      res.json(result.data);
+      return;
+    }
+    res.status(result.status).json({ error: result.error || 'Erro ao validar CPF.' });
   });
 
   // Authoritative server-side check of whether the authenticated user matches SUPERADMIN_EMAIL

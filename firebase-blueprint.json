@@ -177,7 +177,7 @@
         "model": { "type": "string", "minLength": 1, "maxLength": 80 },
         "brand": { "type": "string", "maxLength": 60 },
         "year": { "type": "number" },
-        "type": { "type": "string", "enum": ["Truck", "Carreta", "Bitrem", "VUC", "Toco", "Utilitário"], "maxLength": 32 },
+        "type": { "type": "string", "enum": ["Truck", "Carreta", "Bitrem", "VUC", "Toco", "Utilitário", "Moto"], "maxLength": 32 },
         "driverName": { "type": "string", "maxLength": 100 },
         "driverPhone": { "type": "string", "maxLength": 32 },
         "capacityKg": { "type": "number" },

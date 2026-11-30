@@ -18,7 +18,7 @@ interface VehiclesViewProps {
   onUpgradePlan: () => void;
 }
 
-const VEHICLE_TYPES: VehicleType[] = ['Truck', 'Carreta', 'Bitrem', 'VUC', 'Toco', 'Utilitário'];
+const VEHICLE_TYPES: VehicleType[] = ['Truck', 'Carreta', 'Bitrem', 'VUC', 'Toco', 'Utilitário', 'Moto'];
 
 export const VehiclesView: React.FC<VehiclesViewProps> = ({
   tenantId,
@@ -186,7 +186,7 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
           <Truck className="w-8 h-8 text-neutral-300 mx-auto mb-3" />
           <h3 className="text-sm font-bold text-neutral-900">Nenhum veículo cadastrado</h3>
           <p className="text-xs text-neutral-500 mt-1 mb-4">
-            Cadastre os caminhões e utilitários da transportadora para vincular aos fretes.
+            Cadastre caminhões, utilitários e motos da transportadora para vincular aos fretes.
           </p>
           <button
             type="button"
@@ -301,7 +301,17 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
                   <label className="block text-xs font-medium text-neutral-700 mb-1">Tipo *</label>
                   <select
                     value={type}
-                    onChange={(e) => setType(e.target.value as VehicleType)}
+                    onChange={(e) => {
+                      const nextType = e.target.value as VehicleType;
+                      setType(nextType);
+                      if (!editing) {
+                        if (nextType === 'Moto' && capacityKg === '14000') {
+                          setCapacityKg('150');
+                        } else if (nextType !== 'Moto' && capacityKg === '150') {
+                          setCapacityKg('14000');
+                        }
+                      }
+                    }}
                     className="w-full px-3 py-2 text-sm border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
                   >
                     {VEHICLE_TYPES.map((t) => (
@@ -320,7 +330,7 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
                     type="text"
                     value={brand}
                     onChange={(e) => setBrand(e.target.value)}
-                    placeholder="Volvo / Scania"
+                    placeholder={type === 'Moto' ? 'Honda / Yamaha' : 'Volvo / Scania'}
                     className="w-full px-3 py-2 text-sm border border-neutral-300 rounded-lg"
                   />
                 </div>
@@ -331,7 +341,7 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
                     required
                     value={model}
                     onChange={(e) => setModel(e.target.value)}
-                    placeholder="FH 540"
+                    placeholder={type === 'Moto' ? 'CG 160 / Fazer' : 'FH 540'}
                     className="w-full px-3 py-2 text-sm border border-neutral-300 rounded-lg"
                   />
                 </div>

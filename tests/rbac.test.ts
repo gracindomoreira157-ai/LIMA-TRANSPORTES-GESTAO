@@ -12,6 +12,7 @@ import {
   evaluateTenantSubscription,
   hasCompanyModuleAccess,
   hasPlatformPermission,
+  hasServerSubscriptionTimestamps,
   isPublicRegistrationRoleAllowed,
   isSignupRoutePath,
   resolveAppDestination,
@@ -251,6 +252,127 @@ test('Bloqueio por inadimplência, suspensão manual e liberação após pagamen
   );
   assert.equal(paidActive.isBlocked, false);
   assert.equal(paidActive.isOperational, true);
+});
+
+test('Trial prorrogado por accessExpiresAt, validação de ownerUid e timestamps de servidor', () => {
+  const nowMs = Date.UTC(2026, 10, 20, 12, 0, 0);
+
+  // Quando trialEndAt já expirou mas accessExpiresAt foi prorrogado pelo admin, deve permanecer operacional
+  const extendedTrial = evaluateTenantSubscription(
+    {
+      status: 'trial',
+      trialEndAt: fakeTimestamp(nowMs - 2 * 24 * 60 * 60 * 1000),
+      accessExpiresAt: fakeTimestamp(nowMs + 15 * 24 * 60 * 60 * 1000),
+      currentPeriodEnd: '2026-12-05',
+    },
+    nowMs
+  );
+  assert.equal(extendedTrial.isOperational, true);
+  assert.equal(extendedTrial.isBlocked, false);
+  assert.equal(extendedTrial.daysRemaining, 15);
+
+  // Verificação de timestamps exigidos pelas Firestore Rules
+  assert.equal(
+    hasServerSubscriptionTimestamps({
+      status: 'trial',
+      trialEndAt: undefined,
+      accessExpiresAt: fakeTimestamp(nowMs + 1000),
+    }),
+    true
+  );
+  assert.equal(
+    hasServerSubscriptionTimestamps({
+      status: 'trial',
+      trialEndAt: undefined,
+      accessExpiresAt: undefined,
+    }),
+    false
+  );
+  assert.equal(
+    hasServerSubscriptionTimestamps({
+      status: 'active',
+      trialEndAt: fakeTimestamp(nowMs + 1000),
+      accessExpiresAt: undefined,
+    }),
+    false
+  );
+  assert.equal(
+    hasServerSubscriptionTimestamps({
+      status: 'active',
+      trialEndAt: undefined,
+      accessExpiresAt: fakeTimestamp(nowMs + 1000),
+    }),
+    true
+  );
+
+  // COMPANY_OWNER só tem acesso irrestrito quando currentUid === tenantOwnerUid ou possui member doc ativo
+  assert.equal(
+    hasCompanyModuleAccess({
+      role: 'COMPANY_OWNER',
+      member: null,
+      userTenantId: 'ten_alpha',
+      targetTenantId: 'ten_alpha',
+      module: 'quotes',
+      currentUid: 'owner_uid',
+      tenantOwnerUid: 'owner_uid',
+    }),
+    true
+  );
+
+  assert.equal(
+    hasCompanyModuleAccess({
+      role: 'COMPANY_OWNER',
+      member: null,
+      userTenantId: 'ten_alpha',
+      targetTenantId: 'ten_alpha',
+      module: 'quotes',
+      currentUid: 'other_uid',
+      tenantOwnerUid: 'owner_uid',
+    }),
+    false
+  );
+
+  assert.equal(
+    hasCompanyModuleAccess({
+      role: 'COMPANY_OWNER',
+      member: {
+        uid: 'other_uid',
+        tenantId: 'ten_alpha',
+        email: 'socio@alpha.com',
+        displayName: 'Sócio Alpha',
+        role: 'COMPANY_ADMIN',
+        permissions: { ...DEFAULT_COMPANY_ADMIN_PERMISSIONS, quotes: true },
+        active: true,
+      },
+      userTenantId: 'ten_alpha',
+      targetTenantId: 'ten_alpha',
+      module: 'quotes',
+      currentUid: 'other_uid',
+      tenantOwnerUid: 'owner_uid',
+    }),
+    true
+  );
+
+  assert.equal(
+    hasCompanyModuleAccess({
+      role: 'COMPANY_OWNER',
+      member: {
+        uid: 'other_uid',
+        tenantId: 'ten_alpha',
+        email: 'socio@alpha.com',
+        displayName: 'Sócio Alpha',
+        role: 'COMPANY_ADMIN',
+        permissions: { ...DEFAULT_COMPANY_ADMIN_PERMISSIONS, quotes: false },
+        active: true,
+      },
+      userTenantId: 'ten_alpha',
+      targetTenantId: 'ten_alpha',
+      module: 'quotes',
+      currentUid: 'other_uid',
+      tenantOwnerUid: 'owner_uid',
+    }),
+    false
+  );
 });
 
 test('Redirecionamento inicial: Login em /, Cadastro apenas em /cadastro ou /criar-conta, e tela de carregamento sem flash', () => {

@@ -103,15 +103,22 @@ export const SubscriberWorkspace: React.FC = () => {
   const [dataLoading, setDataLoading] = useState(true);
 
   const canAccessModule = useMemo(() => {
+    const resolvedUserTenantId =
+      userProfile?.tenantId ||
+      (tenant?.ownerUid && firebaseUser?.uid && tenant.ownerUid === firebaseUser.uid
+        ? tenant.id
+        : tenantMember?.tenantId || '');
     return (moduleKey: CompanyModuleKey) =>
       hasCompanyModuleAccess({
         role: effectiveRole,
         member: tenantMember,
-        userTenantId: userProfile?.tenantId || tenant?.id || '',
+        userTenantId: resolvedUserTenantId,
         targetTenantId: tenant?.id || '',
         module: moduleKey,
+        currentUid: firebaseUser?.uid,
+        tenantOwnerUid: tenant?.ownerUid,
       });
-  }, [effectiveRole, tenantMember, userProfile?.tenantId, tenant?.id]);
+  }, [effectiveRole, tenantMember, userProfile?.tenantId, tenant?.id, tenant?.ownerUid, firebaseUser?.uid]);
 
   const visibleNavItems = useMemo(
     () =>
@@ -599,7 +606,7 @@ export const SubscriberWorkspace: React.FC = () => {
               {effectiveTab === 'orcamentos-mudancas' && allowQuotes && (
                 <MovingQuotesView
                   tenant={tenant}
-                  ownerUid={tenant.ownerUid}
+                  ownerUid={tenant.ownerUid || firebaseUser.uid}
                   movingQuotes={movingQuotes}
                   clients={clients}
                   nextFreightNumber={freights.length + 1}

@@ -20,8 +20,16 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { useAuth } from '../../contexts/AuthContext';
+import { validateCpfOrCnpj, type CnpjLookupResult } from '../../lib/brDocuments';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
 import { buildFreightWhatsAppUrl, generateFreightPdf } from '../../lib/pdfAndWhatsApp';
+import {
+  CnpjInfoCard,
+  CpfLookupConsentBox,
+  DocumentLookupField,
+  QuickCepField,
+} from '../common/DocumentCepTools';
 import {
   FREIGHT_EXPENSE_CATEGORY_LABELS,
   FREIGHT_PAYMENT_STATUS_LABELS,
@@ -64,6 +72,7 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
   currentPlan,
   onUpgradePlan,
 }) => {
+  const { getIdToken } = useAuth();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [modalOpen, setModalOpen] = useState(false);
@@ -71,11 +80,18 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
   const [editing, setEditing] = useState<Freight | null>(null);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   // Freight form state
   const [code, setCode] = useState('');
   const [clientId, setClientId] = useState('');
   const [clientName, setClientName] = useState('');
+  const [senderDoc, setSenderDoc] = useState('');
+  const [senderCep, setSenderCep] = useState('');
+  const [senderCnpjInfo, setSenderCnpjInfo] = useState<CnpjLookupResult | null>(null);
+  const [recipientDoc, setRecipientDoc] = useState('');
+  const [recipientCep, setRecipientCep] = useState('');
+  const [recipientCnpjInfo, setRecipientCnpjInfo] = useState<CnpjLookupResult | null>(null);
   const [vehicleId, setVehicleId] = useState('');
   const [vehiclePlate, setVehiclePlate] = useState('');
   const [driverName, setDriverName] = useState('');
@@ -112,10 +128,17 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
       return;
     }
     setFeedback(null);
+    setModalError(null);
     setEditing(null);
     setCode(`FRT-${new Date().getFullYear()}-${String(freights.length + 1).padStart(3, '0')}`);
     setClientId('');
     setClientName('');
+    setSenderDoc('');
+    setSenderCep('');
+    setSenderCnpjInfo(null);
+    setRecipientDoc('');
+    setRecipientCep('');
+    setRecipientCnpjInfo(null);
     setVehicleId('');
     setVehiclePlate('');
     setDriverName('');
@@ -136,10 +159,17 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
 
   const openEdit = (f: Freight) => {
     setFeedback(null);
+    setModalError(null);
     setEditing(f);
     setCode(f.code);
     setClientId(f.clientId || '');
     setClientName(f.clientName);
+    setSenderDoc('');
+    setSenderCep('');
+    setSenderCnpjInfo(null);
+    setRecipientDoc('');
+    setRecipientCep('');
+    setRecipientCnpjInfo(null);
     setVehicleId(f.vehicleId || '');
     setVehiclePlate(f.vehiclePlate || '');
     setDriverName(f.driverName || '');
@@ -175,7 +205,25 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
 
   const handleSaveFreight = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!clientName.trim() || !origin.trim() || !destination.trim()) return;
+    setModalError(null);
+    if (!clientName.trim() || !origin.trim() || !destination.trim()) {
+      setModalError('Informe cliente, origem e destino do frete.');
+      return;
+    }
+    if (senderDoc.trim()) {
+      const checkSender = validateCpfOrCnpj(senderDoc);
+      if (!checkSender.valid) {
+        setModalError(`Remetente: ${checkSender.error || 'CPF/CNPJ inválido.'}`);
+        return;
+      }
+    }
+    if (recipientDoc.trim()) {
+      const checkRecipient = validateCpfOrCnpj(recipientDoc);
+      if (!checkRecipient.valid) {
+        setModalError(`Destinatário: ${checkRecipient.error || 'CPF/CNPJ inválido.'}`);
+        return;
+      }
+    }
     setSaving(true);
     const colPath = `tenants/${tenant.id}/freights`;
     const numericValue = Math.max(0, Number(freightValue) || 0);
@@ -596,6 +644,12 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
             </div>
 
             <form onSubmit={handleSaveFreight} className="p-6 space-y-4">
+              {modalError && (
+                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700">
+                  {modalError}
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-neutral-700 mb-1">Código *</label>
@@ -630,6 +684,103 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
                     value={clientName}
                     onChange={(e) => setClientName(e.target.value)}
                     className="w-full px-3 py-2 text-sm border border-neutral-300 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              {/* Remetente & Destinatário: Consulta automática CPF / CNPJ / CEP */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-3.5 rounded-xl bg-neutral-50 border border-neutral-200">
+                <div className="space-y-2.5">
+                  <div className="text-xs font-bold text-neutral-950">
+                    Remetente / Origem (consulta rápida)
+                  </div>
+                  <DocumentLookupField
+                    mode="cpf_or_cnpj"
+                    label="CPF ou CNPJ do Remetente"
+                    value={senderDoc}
+                    onChangeValue={(masked) => {
+                      setSenderDoc(masked);
+                      if (masked.replace(/\D/g, '').length < 14) setSenderCnpjInfo(null);
+                    }}
+                    onCnpjFound={(data) => {
+                      setSenderCnpjInfo(data);
+                      if (!clientName.trim()) setClientName(data.legalName);
+                      if (data.cep) setSenderCep(data.cep);
+                      if (data.city && data.state) {
+                        setOrigin(`${data.city} - ${data.state}`);
+                      }
+                    }}
+                  />
+                  <CpfLookupConsentBox
+                    cpf={senderDoc.replace(/\D/g, '').length <= 11 ? senderDoc : ''}
+                    getIdToken={getIdToken}
+                    onResult={(res) => {
+                      if (res.name && !clientName.trim()) setClientName(res.name);
+                    }}
+                  />
+                  <CnpjInfoCard data={senderCnpjInfo} />
+                  <QuickCepField
+                    label="CEP de Origem"
+                    value={senderCep}
+                    onChangeValue={setSenderCep}
+                    onAddressFound={(cepData) => {
+                      const label = [
+                        cepData.street,
+                        cepData.neighborhood,
+                        cepData.city && cepData.state ? `${cepData.city} - ${cepData.state}` : cepData.city,
+                      ]
+                        .filter(Boolean)
+                        .join(', ');
+                      if (label) setOrigin(label.slice(0, 120));
+                    }}
+                  />
+                </div>
+
+                <div className="space-y-2.5">
+                  <div className="text-xs font-bold text-neutral-950">
+                    Destinatário / Destino (consulta rápida)
+                  </div>
+                  <DocumentLookupField
+                    mode="cpf_or_cnpj"
+                    label="CPF ou CNPJ do Destinatário"
+                    value={recipientDoc}
+                    onChangeValue={(masked) => {
+                      setRecipientDoc(masked);
+                      if (masked.replace(/\D/g, '').length < 14) setRecipientCnpjInfo(null);
+                    }}
+                    onCnpjFound={(data) => {
+                      setRecipientCnpjInfo(data);
+                      if (data.cep) setRecipientCep(data.cep);
+                      if (data.city && data.state) {
+                        setDestination(`${data.city} - ${data.state}`);
+                      }
+                      if (!notes.trim()) {
+                        setNotes(`Destinatário: ${data.legalName}`);
+                      }
+                    }}
+                  />
+                  <CpfLookupConsentBox
+                    cpf={recipientDoc.replace(/\D/g, '').length <= 11 ? recipientDoc : ''}
+                    getIdToken={getIdToken}
+                    onResult={(res) => {
+                      if (res.name && !notes.trim()) setNotes(`Destinatário: ${res.name}`);
+                    }}
+                  />
+                  <CnpjInfoCard data={recipientCnpjInfo} />
+                  <QuickCepField
+                    label="CEP de Destino"
+                    value={recipientCep}
+                    onChangeValue={setRecipientCep}
+                    onAddressFound={(cepData) => {
+                      const label = [
+                        cepData.street,
+                        cepData.neighborhood,
+                        cepData.city && cepData.state ? `${cepData.city} - ${cepData.state}` : cepData.city,
+                      ]
+                        .filter(Boolean)
+                        .join(', ');
+                      if (label) setDestination(label.slice(0, 120));
+                    }}
                   />
                 </div>
               </div>

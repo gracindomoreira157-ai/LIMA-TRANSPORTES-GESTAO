@@ -2,6 +2,14 @@ import React, { useState } from 'react';
 import { addDoc, collection, deleteDoc, doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { Pencil, Plus, Search, Trash2, Users, X } from 'lucide-react';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
+import { useAuth } from '../../contexts/AuthContext';
+import { validateCpfOrCnpj, type CnpjLookupResult } from '../../lib/brDocuments';
+import {
+  CnpjInfoCard,
+  CpfLookupConsentBox,
+  DocumentLookupField,
+  QuickCepField,
+} from '../common/DocumentCepTools';
 import type { Client } from '../../types/domain';
 
 interface ClientsViewProps {
@@ -11,13 +19,17 @@ interface ClientsViewProps {
 }
 
 export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, clients }) => {
+  const { getIdToken } = useAuth();
   const [search, setSearch] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Client | null>(null);
   const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const [name, setName] = useState('');
   const [documentNum, setDocumentNum] = useState('');
+  const [cepLookup, setCepLookup] = useState('');
+  const [cnpjInfo, setCnpjInfo] = useState<CnpjLookupResult | null>(null);
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
   const [city, setCity] = useState('');
@@ -28,8 +40,11 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
 
   const openCreate = () => {
     setEditing(null);
+    setFormError(null);
     setName('');
     setDocumentNum('');
+    setCepLookup('');
+    setCnpjInfo(null);
     setPhone('');
     setEmail('');
     setCity('');
@@ -42,8 +57,11 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
 
   const openEdit = (c: Client) => {
     setEditing(c);
+    setFormError(null);
     setName(c.name);
     setDocumentNum(c.document || '');
+    setCepLookup('');
+    setCnpjInfo(null);
     setPhone(c.phone || '');
     setEmail(c.email || '');
     setCity(c.city || '');
@@ -54,9 +72,50 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
     setModalOpen(true);
   };
 
+  const handleCnpjFound = (data: CnpjLookupResult) => {
+    setCnpjInfo(data);
+    setName(data.legalName);
+    if (data.phone) setPhone(data.phone);
+    if (data.email) setEmail(data.email);
+    if (data.city) setCity(data.city);
+    if (data.state) setStateUf(data.state);
+    if (data.cep) setCepLookup(data.cep);
+
+    const formattedAddr = [
+      data.street,
+      data.number ? `nº ${data.number}` : '',
+      data.complement,
+      data.neighborhood,
+      data.cep ? `CEP ${data.cep}` : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
+    if (formattedAddr) setAddress(formattedAddr);
+
+    if (!notes.trim()) {
+      const meta = [
+        data.tradeName ? `Nome fantasia: ${data.tradeName}` : '',
+        data.registrationStatus ? `Situação: ${data.registrationStatus}` : '',
+        data.primaryCnae ? `CNAE: ${data.primaryCnae}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      if (meta) setNotes(meta);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (name.trim().length < 2) return;
+    setFormError(null);
+    if (name.trim().length < 2) {
+      setFormError('Informe o nome ou razão social do cliente.');
+      return;
+    }
+    const docCheck = validateCpfOrCnpj(documentNum);
+    if (!docCheck.valid) {
+      setFormError(docCheck.error || 'CPF/CNPJ inválido.');
+      return;
+    }
     setSaving(true);
     const colPath = `tenants/${tenantId}/clients`;
     try {
@@ -226,26 +285,23 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
             </div>
 
             <form onSubmit={handleSave} className="p-6 space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-neutral-700 mb-1">Nome / Razão Social *</label>
-                <input
-                  type="text"
-                  required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-neutral-700 mb-1">CPF / CNPJ</label>
-                  <input
-                    type="text"
-                    value={documentNum}
-                    onChange={(e) => setDocumentNum(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
+              {formError && (
+                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700">
+                  {formError}
                 </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <DocumentLookupField
+                  mode="cpf_or_cnpj"
+                  label="CPF / CNPJ (consulta automática)"
+                  value={documentNum}
+                  onChangeValue={(masked) => {
+                    setDocumentNum(masked);
+                    if (masked.replace(/\D/g, '').length < 14) setCnpjInfo(null);
+                  }}
+                  onCnpjFound={handleCnpjFound}
+                />
                 <div>
                   <label className="block text-xs font-medium text-neutral-700 mb-1">WhatsApp / Telefone</label>
                   <input
@@ -257,6 +313,45 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
                   />
                 </div>
               </div>
+
+              <CpfLookupConsentBox
+                cpf={documentNum.replace(/\D/g, '').length <= 11 ? documentNum : ''}
+                getIdToken={getIdToken}
+                onResult={(res) => {
+                  if (res.name) setName(res.name);
+                }}
+              />
+
+              <CnpjInfoCard data={cnpjInfo} />
+
+              <div>
+                <label className="block text-xs font-medium text-neutral-700 mb-1">Nome / Razão Social *</label>
+                <input
+                  type="text"
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+
+              <QuickCepField
+                value={cepLookup}
+                onChangeValue={setCepLookup}
+                onAddressFound={(cepData) => {
+                  if (cepData.city) setCity(cepData.city);
+                  if (cepData.state) setStateUf(cepData.state);
+                  const composed = [
+                    cepData.street,
+                    cepData.neighborhood ? `Bairro ${cepData.neighborhood}` : '',
+                    cepData.cep ? `CEP ${cepData.cep}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' - ');
+                  if (composed) setAddress(composed);
+                }}
+              />
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-medium text-neutral-700 mb-1">Cidade</label>
@@ -288,7 +383,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-neutral-700 mb-1">Endereço</label>
+                <label className="block text-xs font-medium text-neutral-700 mb-1">Endereço (Rua, número, bairro)</label>
                 <input
                   type="text"
                   value={address}

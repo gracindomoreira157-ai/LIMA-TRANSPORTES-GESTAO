@@ -153,7 +153,7 @@ export interface Client {
   updatedAt?: Timestamp;
 }
 
-export type VehicleType = 'Truck' | 'Carreta' | 'Bitrem' | 'VUC' | 'Toco' | 'Utilitário';
+export type VehicleType = 'Truck' | 'Carreta' | 'Bitrem' | 'VUC' | 'Toco' | 'Utilitário' | 'Moto';
 export type VehicleStatus = 'available' | 'in_transit' | 'maintenance';
 
 export interface Vehicle {

@@ -16,12 +16,19 @@ import {
   type Quote,
   type Tenant,
 } from '../types/domain';
-import { calculateMovingQuoteSubtotal } from './movingQuotes';
+import {
+  calculateMovingQuoteSubtotal,
+  createEmptyMovingAddress,
+  createEmptyMovingDetails,
+  createEmptyMovingPricing,
+} from './movingQuotes';
 
 const autoTable =
   typeof autoTableImport === 'function'
     ? autoTableImport
-    : (autoTableImport as unknown as { default: typeof autoTableImport }).default;
+    : typeof (autoTableImport as unknown as { default?: typeof autoTableImport })?.default === 'function'
+    ? (autoTableImport as unknown as { default: typeof autoTableImport }).default
+    : (autoTableImport as unknown as { autoTable: typeof autoTableImport }).autoTable;
 
 function drawLimaTransportesLogo(doc: jsPDF, x: number, y: number) {
   // Emerald rounded square emblem
@@ -141,7 +148,14 @@ export function generateMovingQuotePdf(
   options: { save?: boolean } = { save: true }
 ): jsPDF {
   const doc = new jsPDF();
-  addPdfHeader(doc, tenant, 'ORÇAMENTO DE MUDANÇA', quote.code);
+  const safeCode = quote.code || 'MUD-001';
+  const safeClientName = quote.clientName || 'Cliente';
+  const origin = { ...createEmptyMovingAddress(), ...(quote.originAddress || {}) };
+  const destination = { ...createEmptyMovingAddress(), ...(quote.destinationAddress || {}) };
+  const d = { ...createEmptyMovingDetails(), ...(quote.details || {}) };
+  const p = { ...createEmptyMovingPricing(), ...(quote.pricing || {}) };
+
+  addPdfHeader(doc, tenant, 'ORÇAMENTO DE MUDANÇA', safeCode);
 
   const getLastY = (fallback: number) =>
     (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || fallback;
@@ -157,9 +171,14 @@ export function generateMovingQuotePdf(
     theme: 'grid',
     styles: { fontSize: 8.5, cellPadding: 2.5 },
     body: [
-      ['Cliente', quote.clientName, 'Telefone / WhatsApp', quote.clientPhone || '-'],
+      ['Cliente', safeClientName, 'Telefone / WhatsApp', quote.clientPhone || '-'],
       ['CPF', quote.clientCpf || 'Não informado', 'Data Prevista', formatDateBR(quote.movingDate)],
-      ['Status do Orçamento', MOVING_QUOTE_STATUS_LABELS[quote.status], 'Código', quote.code],
+      [
+        'Status do Orçamento',
+        MOVING_QUOTE_STATUS_LABELS[quote.status] || quote.status || 'Em elaboração',
+        'Código',
+        safeCode,
+      ],
     ],
   });
 
@@ -173,7 +192,8 @@ export function generateMovingQuotePdf(
   const formatAddrCell = (addr: MovingQuote['originAddress']) => {
     const line1 = `${addr.street || '-'}, ${addr.number || 'S/N'}${addr.complement ? ' - ' + addr.complement : ''}`;
     const line2 = `${addr.neighborhood || '-'} · ${addr.city || '-'}/${addr.state || '-'} · CEP ${addr.cep || '-'}`;
-    const line3 = `Imóvel: ${MOVING_PROPERTY_TYPE_LABELS[addr.propertyType]} · Andar: ${addr.floor || 'Térreo'} · Elevador: ${addr.hasElevator ? 'Sim' : 'Não'}`;
+    const propLabel = MOVING_PROPERTY_TYPE_LABELS[addr.propertyType] || 'Casa';
+    const line3 = `Imóvel: ${propLabel} · Andar: ${addr.floor || 'Térreo'} · Elevador: ${addr.hasElevator ? 'Sim' : 'Não'}`;
     return `${line1}\n${line2}\n${line3}`;
   };
 
@@ -183,7 +203,7 @@ export function generateMovingQuotePdf(
     headStyles: { fillColor: [15, 18, 20], textColor: [255, 255, 255] },
     styles: { fontSize: 8.5, cellPadding: 3 },
     head: [['Endereço de Origem', 'Endereço de Destino']],
-    body: [[formatAddrCell(quote.originAddress), formatAddrCell(quote.destinationAddress)]],
+    body: [[formatAddrCell(origin), formatAddrCell(destination)]],
   });
 
   // 3. Detalhes da Mudança
@@ -193,7 +213,6 @@ export function generateMovingQuotePdf(
   doc.setTextColor(15, 23, 42);
   doc.text('3. Inventário e Serviços Contratados', 14, y2 + 8);
 
-  const d = quote.details;
   autoTable(doc, {
     startY: y2 + 11,
     theme: 'grid',
@@ -232,7 +251,6 @@ export function generateMovingQuotePdf(
   doc.setTextColor(15, 23, 42);
   doc.text('4. Composição de Preços', 14, y3 + 8);
 
-  const p = quote.pricing;
   const subtotal = calculateMovingQuoteSubtotal(p);
   autoTable(doc, {
     startY: y3 + 11,
@@ -287,7 +305,9 @@ export function generateMovingQuotePdf(
   );
 
   if (options.save !== false) {
-    doc.save(`Orcamento_Mudanca_${quote.code}_${quote.clientName.replace(/\s+/g, '_')}.pdf`);
+    const fileCode = safeCode.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const fileClient = safeClientName.replace(/[^a-zA-Z0-9_-]/g, '_');
+    doc.save(`Orcamento_Mudanca_${fileCode}_${fileClient}.pdf`);
   }
   return doc;
 }
@@ -386,10 +406,10 @@ export function buildQuoteWhatsAppUrl(quote: Quote, tenant: Tenant): string {
 export function buildMovingQuoteWhatsAppUrl(quote: MovingQuote, tenant: Tenant): string {
   const digits = (quote.clientPhone || '').replace(/\D/g, '');
   const phonePrefix = digits.length >= 10 ? (digits.startsWith('55') ? digits : `55${digits}`) : '';
-  const o = quote.originAddress;
-  const dest = quote.destinationAddress;
-  const d = quote.details;
-  const p = quote.pricing;
+  const o = { ...createEmptyMovingAddress(), ...(quote.originAddress || {}) };
+  const dest = { ...createEmptyMovingAddress(), ...(quote.destinationAddress || {}) };
+  const d = { ...createEmptyMovingDetails(), ...(quote.details || {}) };
+  const p = { ...createEmptyMovingPricing(), ...(quote.pricing || {}) };
 
   const services = [
     d.needsDisassembly ? 'Desmontagem' : null,
@@ -403,12 +423,12 @@ export function buildMovingQuoteWhatsAppUrl(quote: MovingQuote, tenant: Tenant):
     `Orçamento de Mudança: *${quote.code}*`,
     `Cliente: ${quote.clientName}`,
     `Data prevista: ${formatDateBR(quote.movingDate)}`,
-    `Origem: ${o.street || ''}, ${o.number || 'S/N'} - ${o.city || ''}/${o.state || ''} (${MOVING_PROPERTY_TYPE_LABELS[o.propertyType]}, Elevador: ${o.hasElevator ? 'Sim' : 'Não'})`,
-    `Destino: ${dest.street || ''}, ${dest.number || 'S/N'} - ${dest.city || ''}/${dest.state || ''} (${MOVING_PROPERTY_TYPE_LABELS[dest.propertyType]}, Elevador: ${dest.hasElevator ? 'Sim' : 'Não'})`,
+    `Origem: ${o.street || ''}, ${o.number || 'S/N'} - ${o.city || ''}/${o.state || ''} (${MOVING_PROPERTY_TYPE_LABELS[o.propertyType] || 'Casa'}, Elevador: ${o.hasElevator ? 'Sim' : 'Não'})`,
+    `Destino: ${dest.street || ''}, ${dest.number || 'S/N'} - ${dest.city || ''}/${dest.state || ''} (${MOVING_PROPERTY_TYPE_LABELS[dest.propertyType] || 'Casa'}, Elevador: ${dest.hasElevator ? 'Sim' : 'Não'})`,
     `Detalhes: ${d.roomsCount} quarto(s), ${d.boxesCount} caixa(s)`,
     services.length > 0 ? `Serviços: ${services.join(', ')}` : null,
     `Valor Total: *${formatBRL(p.totalValue)}*`,
-    `Status: ${MOVING_QUOTE_STATUS_LABELS[quote.status]}`,
+    `Status: ${MOVING_QUOTE_STATUS_LABELS[quote.status] || quote.status}`,
     d.additionalNotes ? `Obs: ${d.additionalNotes}` : null,
   ]
     .filter(Boolean)

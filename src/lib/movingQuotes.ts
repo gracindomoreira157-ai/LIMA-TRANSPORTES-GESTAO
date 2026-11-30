@@ -10,7 +10,15 @@ import {
   type MovingPricing,
   type MovingQuote,
   type PaymentMethod,
+  type Tenant,
+  type TenantMember,
+  type UserRole,
 } from '../types/domain';
+import {
+  evaluateTenantSubscription,
+  hasCompanyModuleAccess,
+  hasServerSubscriptionTimestamps,
+} from './rbac';
 
 export function createEmptyMovingAddress(): MovingAddress {
   return {
@@ -60,13 +68,43 @@ export function createEmptyMovingPricing(): MovingPricing {
   };
 }
 
+export function parseBrazilianNumberInput(raw: unknown): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  }
+  const text = String(raw ?? '')
+    .trim()
+    .replace(/R\$/gi, '')
+    .replace(/\s+/g, '');
+  if (!text) return 0;
+
+  let normalized = text;
+  const lastComma = text.lastIndexOf(',');
+  const lastDot = text.lastIndexOf('.');
+
+  if (lastComma !== -1 && lastDot !== -1) {
+    if (lastComma > lastDot) {
+      normalized = text.replace(/\./g, '').replace(',', '.');
+    } else {
+      normalized = text.replace(/,/g, '');
+    }
+  } else if (lastComma !== -1) {
+    normalized = text.replace(',', '.');
+  }
+
+  normalized = normalized.replace(/[^0-9.\-]/g, '');
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  return parsed;
+}
+
 function roundCurrency(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.round(value * 100) / 100;
 }
 
 function safePositiveNumber(value: unknown, max = 100_000_000): number {
-  const num = Number(value);
+  const num = typeof value === 'string' ? parseBrazilianNumberInput(value) : Number(value);
   if (!Number.isFinite(num) || num < 0) return 0;
   return Math.min(max, roundCurrency(num));
 }
@@ -113,17 +151,23 @@ export function normalizeText(value?: string): string {
 }
 
 export function sanitizeMovingAddress(addr: MovingAddress): MovingAddress {
+  const validPropertyType =
+    addr?.propertyType === 'casa' ||
+    addr?.propertyType === 'apartamento' ||
+    addr?.propertyType === 'comercial'
+      ? addr.propertyType
+      : 'casa';
   return {
-    cep: (addr.cep || '').trim().slice(0, 16),
-    street: (addr.street || '').trim().slice(0, 160),
-    number: (addr.number || '').trim().slice(0, 24),
-    complement: (addr.complement || '').trim().slice(0, 100),
-    neighborhood: (addr.neighborhood || '').trim().slice(0, 100),
-    city: (addr.city || '').trim().slice(0, 80),
-    state: (addr.state || '').trim().toUpperCase().slice(0, 4),
-    propertyType: addr.propertyType,
-    floor: (addr.floor || '').trim().slice(0, 24),
-    hasElevator: Boolean(addr.hasElevator),
+    cep: (addr?.cep || '').trim().slice(0, 16),
+    street: (addr?.street || '').trim().slice(0, 160),
+    number: (addr?.number || '').trim().slice(0, 24),
+    complement: (addr?.complement || '').trim().slice(0, 100),
+    neighborhood: (addr?.neighborhood || '').trim().slice(0, 100),
+    city: (addr?.city || '').trim().slice(0, 80),
+    state: (addr?.state || '').trim().toUpperCase().slice(0, 4),
+    propertyType: validPropertyType,
+    floor: (addr?.floor || '').trim().slice(0, 24),
+    hasElevator: Boolean(addr?.hasElevator),
   };
 }
 
@@ -165,12 +209,249 @@ export function sanitizeMovingPricing(
   };
 }
 
-export function formatMovingAddressShort(addr: MovingAddress): string {
-  const cityState = [addr.city?.trim(), addr.state?.trim().toUpperCase()]
+const VALID_MOVING_QUOTE_STATUSES = new Set([
+  'draft',
+  'sent',
+  'awaiting_approval',
+  'approved',
+  'rejected',
+  'converted',
+]);
+
+export function buildMovingQuoteWritePayload(params: {
+  code: string;
+  clientName: string;
+  clientPhone?: string;
+  clientCpf?: string;
+  movingDate?: string;
+  originAddress: MovingAddress;
+  destinationAddress: MovingAddress;
+  details: MovingDetails;
+  pricing: Omit<MovingPricing, 'totalValue'>;
+  status: MovingQuote['status'];
+}) {
+  const normalizedCode = (params.code || '').trim().slice(0, 32);
+  const normalizedClientName = (params.clientName || '').trim().slice(0, 120);
+  const cleanOrigin = sanitizeMovingAddress(params.originAddress);
+  const cleanDestination = sanitizeMovingAddress(params.destinationAddress);
+
+  if (normalizedCode.length < 2) {
+    throw new Error('Informe um código válido com pelo menos 2 caracteres (ex: MUD-2026-001).');
+  }
+  if (normalizedClientName.length < 2) {
+    throw new Error('Informe o nome completo do cliente (mínimo 2 caracteres).');
+  }
+  if (!cleanOrigin.city) {
+    throw new Error('Informe a cidade no endereço de origem.');
+  }
+  if (!cleanDestination.city) {
+    throw new Error('Informe a cidade no endereço de destino.');
+  }
+
+  const safeStatus: MovingQuote['status'] = VALID_MOVING_QUOTE_STATUSES.has(params.status)
+    ? params.status
+    : 'draft';
+
+  return {
+    code: normalizedCode,
+    clientName: normalizedClientName,
+    clientPhone: (params.clientPhone || '').trim().slice(0, 32),
+    clientCpf: (params.clientCpf || '').trim().slice(0, 24),
+    movingDate: ((params.movingDate || '').trim() || todayISO()).slice(0, 32),
+    originAddress: cleanOrigin,
+    destinationAddress: cleanDestination,
+    details: sanitizeMovingDetails(params.details),
+    pricing: sanitizeMovingPricing(params.pricing),
+    status: safeStatus,
+  };
+}
+
+export interface MovingQuoteAccessDiagnostics {
+  allowed: boolean;
+  category?: 'auth' | 'subscription' | 'permission' | 'tenant';
+  message?: string;
+}
+
+export function diagnoseMovingQuoteAccess(params: {
+  isAuthenticated: boolean;
+  emailVerified: boolean;
+  uid?: string | null;
+  role: UserRole;
+  userTenantId?: string | null;
+  tenant: Tenant | null | undefined;
+  member: TenantMember | null | undefined;
+  nowMs?: number;
+}): MovingQuoteAccessDiagnostics {
+  const {
+    isAuthenticated,
+    emailVerified,
+    uid,
+    role,
+    userTenantId,
+    tenant,
+    member,
+    nowMs = Date.now(),
+  } = params;
+
+  if (!isAuthenticated || !uid) {
+    return {
+      allowed: false,
+      category: 'auth',
+      message: 'Sua sessão de login expirou ou não foi identificada. Entre novamente para salvar o orçamento.',
+    };
+  }
+
+  if (!emailVerified) {
+    return {
+      allowed: false,
+      category: 'auth',
+      message: 'Seu e-mail ainda não foi verificado. Confirme o link enviado ao seu e-mail e recarregue a página.',
+    };
+  }
+
+  if (!tenant || !tenant.id) {
+    return {
+      allowed: false,
+      category: 'tenant',
+      message: 'Empresa não localizada na sessão atual. Recarregue a página para sincronizar seu cadastro.',
+    };
+  }
+
+  const effectiveUserTenantId =
+    userTenantId ||
+    (tenant.ownerUid === uid ? tenant.id : member?.tenantId || '');
+
+  if (!effectiveUserTenantId || effectiveUserTenantId !== tenant.id) {
+    return {
+      allowed: false,
+      category: 'tenant',
+      message: 'Sua conta está vinculada a outra empresa e não possui autorização para gravar orçamentos neste ambiente.',
+    };
+  }
+
+  if (role !== 'SUPER_ADMIN') {
+    const subEval = evaluateTenantSubscription(tenant, nowMs);
+    if (subEval.isBlocked) {
+      return {
+        allowed: false,
+        category: 'subscription',
+        message: subEval.reason,
+      };
+    }
+    if (!hasServerSubscriptionTimestamps(tenant)) {
+      return {
+        allowed: false,
+        category: 'subscription',
+        message:
+          'A validade da assinatura/teste desta empresa está sem registro de data no servidor. Solicite ao administrador a atualização em "Liberar +30d" ou verifique o plano.',
+      };
+    }
+  }
+
+  const hasAccess = hasCompanyModuleAccess({
+    role,
+    member,
+    userTenantId: effectiveUserTenantId,
+    targetTenantId: tenant.id,
+    module: 'quotes',
+    currentUid: uid,
+    tenantOwnerUid: tenant.ownerUid,
+  });
+
+  if (!hasAccess) {
+    if (member && !member.active) {
+      return {
+        allowed: false,
+        category: 'permission',
+        message: 'Seu acesso como colaborador nesta empresa está suspenso.',
+      };
+    }
+    return {
+      allowed: false,
+      category: 'permission',
+      message:
+        'Sua conta não possui permissão no módulo de Orçamentos desta empresa. Solicite ao proprietário a liberação em "Equipe e Permissões".',
+    };
+  }
+
+  return { allowed: true };
+}
+
+export interface MovingQuoteErrorContext {
+  isAuthenticated?: boolean;
+  emailVerified?: boolean;
+  subscriptionBlocked?: boolean;
+  subscriptionReason?: string;
+  hasModuleAccess?: boolean;
+  isTenantOwner?: boolean;
+  hasServerTimestamps?: boolean;
+}
+
+export function formatMovingQuoteFirestoreError(
+  error: unknown,
+  context?: MovingQuoteErrorContext
+): string {
+  const code = String((error as { code?: string })?.code || '').toLowerCase();
+  const message =
+    error instanceof Error ? error.message : String(error ?? '');
+  const lower = message.toLowerCase();
+
+  if (
+    code.includes('unauthenticated') ||
+    code.startsWith('auth/') ||
+    lower.includes('unauthenticated') ||
+    context?.isAuthenticated === false
+  ) {
+    return 'Sua sessão de login expirou ou o token de autenticação é inválido. Entre novamente para salvar o orçamento.';
+  }
+
+  if (context?.emailVerified === false) {
+    return 'Confirme a verificação do seu e-mail antes de salvar orçamentos.';
+  }
+
+  if (
+    code.includes('unavailable') ||
+    code.includes('deadline-exceeded') ||
+    lower.includes('offline') ||
+    lower.includes('network') ||
+    lower.includes('failed to fetch')
+  ) {
+    return 'Sem conexão com o Firebase no momento. Verifique sua internet e tente novamente.';
+  }
+
+  if (code.includes('permission-denied') || lower.includes('insufficient permissions')) {
+    if (context?.subscriptionBlocked && context.subscriptionReason) {
+      return `Assinatura ou período de teste inativo: ${context.subscriptionReason}`;
+    }
+    if (context?.hasServerTimestamps === false) {
+      return 'A assinatura/teste da empresa não possui data de validade válida no servidor Firebase. Peça ao administrador para atualizar o status da empresa.';
+    }
+    if (context?.hasModuleAccess === false) {
+      return 'Sua conta não possui permissão no módulo de Orçamentos desta empresa. Solicite ao proprietário a liberação em "Equipe e Permissões".';
+    }
+    if (context?.isTenantOwner === false && context?.hasModuleAccess !== true) {
+      return 'Acesso negado: sua conta não está associada como proprietário ou membro autorizado desta empresa.';
+    }
+    return 'Sem permissão no Firebase para salvar este orçamento. Verifique se seu e-mail foi verificado, se a assinatura/teste não expirou e recarregue a página para atualizar suas credenciais.';
+  }
+
+  if (code.includes('invalid-argument') || lower.includes('invalid')) {
+    return 'Um ou mais campos possuem formato ou tamanho inválido para o banco de dados. Revise os dados informados.';
+  }
+
+  if (code.includes('not-found') || lower.includes('no document to update')) {
+    return 'Este orçamento não foi encontrado no banco de dados (pode ter sido excluído). Recarregue a página.';
+  }
+
+  return 'Não foi possível salvar o orçamento de mudança. Verifique os dados e sua conexão e tente novamente.';
+}
+
+export function formatMovingAddressShort(addr?: Partial<MovingAddress> | null): string {
+  const cityState = [addr?.city?.trim(), addr?.state?.trim().toUpperCase()]
     .filter(Boolean)
     .join(' - ');
   if (cityState) return cityState.slice(0, 120);
-  const streetPart = [addr.street?.trim(), addr.number?.trim()].filter(Boolean).join(', ');
+  const streetPart = [addr?.street?.trim(), addr?.number?.trim()].filter(Boolean).join(', ');
   return (streetPart || 'Endereço não informado').slice(0, 120);
 }
 
@@ -387,6 +668,12 @@ export function buildFreightPayloadFromMovingQuote(params: {
         }
       : null;
 
+  const rawOrigin = formatMovingAddressShort(quote.originAddress);
+  const rawDestination = formatMovingAddressShort(quote.destinationAddress);
+  const safeOrigin = rawOrigin.length >= 2 ? rawOrigin : `${rawOrigin} (Origem)`.slice(0, 120);
+  const safeDestination =
+    rawDestination.length >= 2 ? rawDestination : `${rawDestination} (Destino)`.slice(0, 120);
+
   return {
     freightData: {
       tenantId,
@@ -397,8 +684,8 @@ export function buildFreightPayloadFromMovingQuote(params: {
       vehicleId: '',
       vehiclePlate: '',
       driverName: '',
-      origin: formatMovingAddressShort(quote.originAddress),
-      destination: formatMovingAddressShort(quote.destinationAddress),
+      origin: safeOrigin,
+      destination: safeDestination,
       distanceKm: 0,
       cargoDescription,
       weightKg: 0,
