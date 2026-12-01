@@ -14,7 +14,11 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { validateCpfOrCnpj, type CnpjLookupResult } from '../lib/brDocuments';
+import {
+  formatBrazilianPhoneMask,
+  validateCpfOrCnpj,
+  type CnpjLookupResult,
+} from '../lib/brDocuments';
 import { CnpjInfoCard, DocumentLookupField, QuickCepField } from './common/DocumentCepTools';
 import { ROLE_LABELS, formatBRL, type PlanId } from '../types/domain';
 
@@ -368,7 +372,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ viewMode, onNavigate }) 
                       onCnpjFound={(data) => {
                         setCnpjInfo(data);
                         setCompanyName(data.legalName);
-                        if (data.phone) setPhone(data.phone);
+                        if (data.phone) setPhone(formatBrazilianPhoneMask(data.phone));
                         if (data.city) setCity(data.city);
                         if (data.state) setStateUf(data.state);
                         if (data.cep) setCompanyCep(data.cep);
@@ -413,9 +417,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ viewMode, onNavigate }) 
                       WhatsApp / Telefone
                     </label>
                     <input
-                      type="text"
+                      type="tel"
+                      inputMode="tel"
+                      autoComplete="tel"
+                      maxLength={15}
                       value={phone}
-                      onChange={(e) => setPhone(e.target.value)}
+                      onChange={(e) => setPhone(formatBrazilianPhoneMask(e.target.value))}
                       placeholder="(11) 99999-9999"
                       className="w-full px-3.5 py-2.5 text-sm font-mono border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
                     />
@@ -569,8 +576,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ viewMode, onNavigate }) 
           </div>
 
           <div className="mt-8 pt-4 border-t border-neutral-800 text-xs text-neutral-500">
-            Assinaturas recorrentes seguras processadas no backend via Mercado Pago (Pix, cartão e
-            transferência).
+            Pagamentos seguros processados no backend via InfinitePay (Pix e cartão de crédito).
           </div>
         </div>
 

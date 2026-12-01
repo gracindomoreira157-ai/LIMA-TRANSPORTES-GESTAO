@@ -1,14 +1,17 @@
 import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import {
+  EmailAuthProvider,
   GoogleAuthProvider,
   createUserWithEmailAndPassword,
   onAuthStateChanged,
+  reauthenticateWithCredential,
   reload,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updatePassword,
   updateProfile,
   type User,
 } from 'firebase/auth';
@@ -30,6 +33,7 @@ import {
   auth,
   db,
   handleFirestoreError,
+  isConfiguredSuperAdminEmail,
 } from '../lib/firebase';
 import {
   FULL_COMPANY_PERMISSIONS,
@@ -66,7 +70,7 @@ export const DEFAULT_PLANS_FALLBACK: Plan[] = [
       'Cálculo automático de lucro por frete',
       'Controle de receitas, despesas e contas a receber',
     ],
-    mpPreapprovalPlanId: '',
+    infinitePayPlanCode: '',
     active: true,
   },
   {
@@ -82,15 +86,15 @@ export const DEFAULT_PLANS_FALLBACK: Plan[] = [
       'Fretes e orçamentos ilimitados',
       'Relatórios gerenciais completos de lucro',
       'Gestão de equipe e permissões granulares',
-      'Suporte prioritário e integração Mercado Pago',
+      'Suporte prioritário e integração InfinitePay',
     ],
-    mpPreapprovalPlanId: '',
+    infinitePayPlanCode: '',
     active: true,
   },
 ];
 
 function normalizeUserRole(rawRole: string | undefined, email?: string | null): UserRole {
-  if (email && email.toLowerCase() === SUPERADMIN_EMAIL.toLowerCase()) {
+  if (isConfiguredSuperAdminEmail(email)) {
     return 'SUPER_ADMIN';
   }
   switch (rawRole) {
@@ -156,6 +160,18 @@ interface AuthContextValue {
   }) => Promise<void>;
   acceptPlatformInvite: (invite: PlatformInvite) => Promise<void>;
   acceptCompanyInvite: (invite: CompanyInvite) => Promise<void>;
+  updateAccountProfile: (params: { displayName: string; phone: string }) => Promise<void>;
+  updateCompanyProfile: (params: {
+    companyName: string;
+    cnpj: string;
+    phone: string;
+    city: string;
+    state: string;
+  }) => Promise<void>;
+  changeAccountPassword: (params: {
+    currentPassword: string;
+    newPassword: string;
+  }) => Promise<void>;
   logout: () => Promise<void>;
   getIdToken: () => Promise<string>;
 }
@@ -187,6 +203,8 @@ function mapFirebaseAuthError(err: unknown): string {
       return 'O provedor E-mail/Senha ainda não foi ativado no Firebase Console (Authentication > Sign-in method). Use "Entrar com Google" ou ative E-mail/Senha no console.';
     case 'auth/too-many-requests':
       return 'Muitas tentativas seguidas. Aguarde alguns minutos e tente novamente.';
+    case 'auth/requires-recent-login':
+      return 'Por segurança, faça login novamente antes de alterar sua senha.';
     default:
       return err instanceof Error ? err.message : 'Erro ao autenticar.';
   }
@@ -260,7 +278,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const activeUser = firebaseUser;
     const userEmail = (activeUser.email || '').trim().toLowerCase();
-    const isBootstrapAdmin = userEmail === SUPERADMIN_EMAIL.toLowerCase();
+    const isBootstrapAdmin = isConfiguredSuperAdminEmail(userEmail);
     const unsubs: (() => void)[] = [];
 
     async function bootstrapSuperAdminIfNeeded() {
@@ -290,6 +308,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
+        } else if ((userSnap.data() as { role?: string })?.role !== 'SUPER_ADMIN') {
+          await updateDoc(userRef, {
+            role: 'SUPER_ADMIN',
+            updatedAt: serverTimestamp(),
+          });
         }
 
         for (const defaultPlan of DEFAULT_PLANS_FALLBACK) {
@@ -313,7 +336,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         // Ensure Firestore SDK holds a token with the latest email_verified claim
         const tokenRes = await activeUser.getIdTokenResult();
-        if (!tokenRes.claims.email_verified) {
+        if (tokenRes.claims.email_verified !== true) {
+          await reload(activeUser);
+          if (!activeUser.emailVerified) return;
           await activeUser.getIdToken(true);
         }
       } catch {
@@ -543,7 +568,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     void (async () => {
       try {
         const tokenRes = await activeUser.getIdTokenResult();
-        if (!tokenRes.claims.email_verified) {
+        if (tokenRes.claims.email_verified !== true) {
+          await reload(activeUser);
+          if (!activeUser.emailVerified) return;
           await activeUser.getIdToken(true);
         }
       } catch {
@@ -600,7 +627,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const isSuperAdmin =
     Boolean(firebaseUser?.emailVerified) &&
-    ((firebaseUser?.email || '').trim().toLowerCase() === SUPERADMIN_EMAIL.toLowerCase() ||
+    (isConfiguredSuperAdminEmail(firebaseUser?.email) ||
       isSuperAdminMarker ||
       userProfile?.role === 'SUPER_ADMIN');
 
@@ -787,8 +814,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               currentPeriodEnd: serverTrial.trialEndsAtISO,
               accessExpiresAt: trialEndTs,
               blockedReason: '',
-              mpPreapprovalId: '',
-              mpStatus: '',
+              infinitePayOrderNsu: '',
+              infinitePaySlug: '',
+              infinitePayStatus: '',
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
@@ -995,6 +1023,106 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, []);
 
+  const updateAccountProfile = useCallback(
+    async (params: { displayName: string; phone: string }) => {
+      const user = auth.currentUser;
+      if (!user || !user.emailVerified) {
+        throw new Error('Usuário não autenticado ou e-mail não verificado.');
+      }
+      const cleanName = params.displayName.trim().slice(0, 100);
+      const cleanPhone = params.phone.trim().slice(0, 32);
+      if (cleanName.length < 2) {
+        throw new Error('Informe seu nome com pelo menos 2 caracteres.');
+      }
+
+      await updateProfile(user, { displayName: cleanName });
+
+      const userRef = doc(db, 'users', user.uid);
+      try {
+        await updateDoc(userRef, {
+          displayName: cleanName,
+          phone: cleanPhone,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}`);
+      }
+
+      setUserProfile((prev) => (prev ? { ...prev, displayName: cleanName, phone: cleanPhone } : prev));
+    },
+    []
+  );
+
+  const updateCompanyProfile = useCallback(
+    async (params: {
+      companyName: string;
+      cnpj: string;
+      phone: string;
+      city: string;
+      state: string;
+    }) => {
+      const user = auth.currentUser;
+      if (!user || !user.emailVerified) {
+        throw new Error('Usuário não autenticado ou e-mail não verificado.');
+      }
+      if (!tenant) {
+        throw new Error('Nenhuma transportadora vinculada à conta.');
+      }
+      if (tenant.ownerUid !== user.uid && !isSuperAdmin) {
+        throw new Error('Apenas o proprietário da empresa pode editar os dados da transportadora.');
+      }
+
+      const cleanCompanyName = params.companyName.trim().slice(0, 120);
+      if (cleanCompanyName.length < 2) {
+        throw new Error('Informe o nome da transportadora com pelo menos 2 caracteres.');
+      }
+
+      const cleanCnpj = params.cnpj.trim().slice(0, 24);
+      const cleanPhone = params.phone.trim().slice(0, 32);
+      const cleanCity = params.city.trim().slice(0, 80);
+      const cleanState = params.state.trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2);
+
+      const tenantRef = doc(db, 'tenants', tenant.id);
+      try {
+        await updateDoc(tenantRef, {
+          companyName: cleanCompanyName,
+          cnpj: cleanCnpj,
+          phone: cleanPhone,
+          city: cleanCity,
+          state: cleanState,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `tenants/${tenant.id}`);
+      }
+    },
+    [tenant, isSuperAdmin]
+  );
+
+  const changeAccountPassword = useCallback(
+    async (params: { currentPassword: string; newPassword: string }) => {
+      const user = auth.currentUser;
+      if (!user || !user.email) {
+        throw new Error('Usuário não autenticado.');
+      }
+      if (params.newPassword.length < 6) {
+        throw new Error('A nova senha deve ter pelo menos 6 caracteres.');
+      }
+      try {
+        const credential = EmailAuthProvider.credential(user.email, params.currentPassword);
+        await reauthenticateWithCredential(user, credential);
+        await updatePassword(user, params.newPassword);
+      } catch (err) {
+        const code = (err as { code?: string })?.code || '';
+        if (code === 'auth/invalid-credential' || code === 'auth/wrong-password') {
+          throw new Error('A senha atual informada está incorreta.');
+        }
+        throw new Error(mapFirebaseAuthError(err));
+      }
+    },
+    []
+  );
+
   const logout = useCallback(async () => {
     await signOut(auth);
   }, []);
@@ -1040,6 +1168,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         completeTenantOnboarding,
         acceptPlatformInvite,
         acceptCompanyInvite,
+        updateAccountProfile,
+        updateCompanyProfile,
+        changeAccountPassword,
         logout,
         getIdToken,
       }}

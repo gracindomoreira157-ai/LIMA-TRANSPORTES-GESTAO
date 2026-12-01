@@ -1,7 +1,7 @@
 import type { Timestamp } from 'firebase/firestore';
 
 export type PaymentMethod = 'pix' | 'dinheiro' | 'cartao' | 'transferencia';
-export type InvoicePaymentMethod = PaymentMethod | 'mercadopago';
+export type InvoicePaymentMethod = PaymentMethod | 'infinitepay' | 'mercadopago';
 export type PlanId = 'basico' | 'profissional';
 export type TenantStatus = 'trial' | 'active' | 'past_due' | 'blocked' | 'cancelled';
 
@@ -45,6 +45,7 @@ export interface Plan {
   maxVehicles: number;
   maxFreightsPerMonth: number;
   features: string[];
+  infinitePayPlanCode?: string;
   mpPreapprovalPlanId?: string;
   active: boolean;
   updatedAt?: Timestamp;
@@ -130,6 +131,9 @@ export interface Tenant {
   currentPeriodEnd: string;
   accessExpiresAt?: Timestamp;
   blockedReason?: string;
+  infinitePayOrderNsu?: string;
+  infinitePaySlug?: string;
+  infinitePayStatus?: string;
   mpPreapprovalId?: string;
   mpStatus?: string;
   createdAt?: Timestamp;
@@ -256,7 +260,7 @@ export interface Quote {
 
 export type MovingPropertyType = 'casa' | 'apartamento' | 'comercial';
 
-export type MovingQuoteStatus =
+export type MovingBudgetStatus =
   | 'draft'
   | 'sent'
   | 'awaiting_approval'
@@ -264,65 +268,52 @@ export type MovingQuoteStatus =
   | 'rejected'
   | 'converted';
 
-export interface MovingAddress {
-  cep: string;
-  street: string;
-  number: string;
-  complement: string;
-  neighborhood: string;
-  city: string;
-  state: string;
-  propertyType: MovingPropertyType;
-  floor: string;
-  hasElevator: boolean;
-}
-
-export interface MovingDetails {
-  roomsCount: number;
-  boxesCount: number;
-  sofasCount: number;
-  bedsCount: number;
-  wardrobesCount: number;
-  fridgesCount: number;
-  washingMachinesCount: number;
-  tablesChairsCount: number;
-  otherFurniture: string;
-  needsDisassembly: boolean;
-  needsAssembly: boolean;
-  needsPacking: boolean;
-  helpersCount: number;
-  additionalNotes: string;
-}
-
-export interface MovingPricing {
-  transport: number;
-  helpers: number;
-  packing: number;
-  assemblyDisassembly: number;
-  stairsFee: number;
-  tolls: number;
-  otherCosts: number;
-  discount: number;
-  totalValue: number;
-}
-
-export interface MovingQuote {
+export interface MovingBudget {
   id: string;
   tenantId: string;
   ownerUid: string;
   code: string;
+  clientId?: string;
   clientName: string;
   clientPhone: string;
-  clientCpf?: string;
+  clientDocument?: string;
   movingDate: string;
-  originAddress: MovingAddress;
-  destinationAddress: MovingAddress;
-  details: MovingDetails;
-  pricing: MovingPricing;
-  status: MovingQuoteStatus;
+  validUntil: string;
+  paymentMethod: PaymentMethod;
+  status: MovingBudgetStatus;
+  originCep: string;
+  originAddress: string;
+  originCity: string;
+  originState: string;
+  originPropertyType: MovingPropertyType;
+  originFloor: string;
+  originHasElevator: boolean;
+  destinationCep: string;
+  destinationAddress: string;
+  destinationCity: string;
+  destinationState: string;
+  destinationPropertyType: MovingPropertyType;
+  destinationFloor: string;
+  destinationHasElevator: boolean;
+  roomsCount: number;
+  boxesCount: number;
+  helpersCount: number;
+  needsDisassembly: boolean;
+  needsAssembly: boolean;
+  needsPacking: boolean;
+  inventorySummary: string;
+  notes: string;
+  transportValue: number;
+  helpersValue: number;
+  packingValue: number;
+  assemblyValue: number;
+  stairsValue: number;
+  tollsValue: number;
+  otherCostsValue: number;
+  discountValue: number;
+  totalValue: number;
   convertedFreightId?: string;
   convertedFreightCode?: string;
-  convertedClientId?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -403,6 +394,8 @@ export interface SubscriptionInvoice {
   paidAt?: string;
   paymentMethod: InvoicePaymentMethod;
   status: 'pending' | 'paid' | 'overdue' | 'cancelled';
+  infinitePayTransactionNsu?: string;
+  infinitePaySlug?: string;
   mpPaymentId?: string;
   notes?: string;
   createdAt?: Timestamp;
@@ -457,7 +450,8 @@ export const PAYMENT_METHOD_LABELS: Record<InvoicePaymentMethod, string> = {
   dinheiro: 'Dinheiro',
   cartao: 'Cartão',
   transferencia: 'Transferência',
-  mercadopago: 'Mercado Pago',
+  infinitepay: 'InfinitePay',
+  mercadopago: 'Mercado Pago (Legado)',
 };
 
 export const FREIGHT_STATUS_LABELS: Record<FreightStatus, string> = {
@@ -506,7 +500,7 @@ export const MOVING_PROPERTY_TYPE_LABELS: Record<MovingPropertyType, string> = {
   comercial: 'Comercial',
 };
 
-export const MOVING_QUOTE_STATUS_LABELS: Record<MovingQuoteStatus, string> = {
+export const MOVING_BUDGET_STATUS_LABELS: Record<MovingBudgetStatus, string> = {
   draft: 'Em elaboração',
   sent: 'Enviado ao cliente',
   awaiting_approval: 'Aguardando aprovação',

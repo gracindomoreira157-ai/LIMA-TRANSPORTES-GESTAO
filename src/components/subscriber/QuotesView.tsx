@@ -20,7 +20,12 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
-import { validateCpfOrCnpj, type CnpjLookupResult } from '../../lib/brDocuments';
+import {
+  formatBrazilianPhoneMask,
+  normalizeCnpjDigits,
+  validateCpfOrCnpj,
+  type CnpjLookupResult,
+} from '../../lib/brDocuments';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
 import { buildQuoteWhatsAppUrl, generateQuotePdf } from '../../lib/pdfAndWhatsApp';
 import {
@@ -120,7 +125,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
     setClientName(q.clientName);
     setClientDoc('');
     setClientCnpjInfo(null);
-    setClientPhone(q.clientPhone || '');
+    setClientPhone(formatBrazilianPhoneMask(q.clientPhone || ''));
     setOriginCep('');
     setDestCep('');
     setOrigin(q.origin);
@@ -142,7 +147,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
     const found = clients.find((c) => c.id === id);
     if (found) {
       setClientName(found.name);
-      if (found.phone) setClientPhone(found.phone);
+      if (found.phone) setClientPhone(formatBrazilianPhoneMask(found.phone));
       if (found.document) setClientDoc(found.document);
     }
   };
@@ -473,7 +478,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   onCnpjFound={(data) => {
                     setClientCnpjInfo(data);
                     setClientName(data.legalName);
-                    if (data.phone) setClientPhone(data.phone);
+                    if (data.phone) setClientPhone(formatBrazilianPhoneMask(data.phone));
                     if (data.cep) setOriginCep(data.cep);
                     if (data.city && data.state && !origin.trim()) {
                       setOrigin(`${data.city} - ${data.state}`);
@@ -481,10 +486,17 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   }}
                 />
                 <CpfLookupConsentBox
-                  cpf={clientDoc.replace(/\D/g, '').length <= 11 ? clientDoc : ''}
+                  cpf={/^\d{1,11}$/.test(normalizeCnpjDigits(clientDoc)) ? clientDoc : ''}
                   getIdToken={getIdToken}
                   onResult={(res) => {
                     if (res.name) setClientName(res.name);
+                    if (res.phone && !clientPhone.trim()) {
+                      setClientPhone(formatBrazilianPhoneMask(res.phone));
+                    }
+                    if (res.cep && !originCep.trim()) setOriginCep(res.cep);
+                    if (res.city && res.state && !origin.trim()) {
+                      setOrigin(`${res.city} - ${res.state}`);
+                    }
                   }}
                 />
                 <CnpjInfoCard data={clientCnpjInfo} />
@@ -504,9 +516,12 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 <div>
                   <label className="block text-xs font-medium text-neutral-700 mb-1">WhatsApp do Cliente</label>
                   <input
-                    type="text"
+                    type="tel"
+                    inputMode="tel"
+                    autoComplete="tel"
+                    maxLength={15}
                     value={clientPhone}
-                    onChange={(e) => setClientPhone(e.target.value)}
+                    onChange={(e) => setClientPhone(formatBrazilianPhoneMask(e.target.value))}
                     placeholder="(11) 99999-9999"
                     className="w-full px-3 py-2 text-sm font-mono border border-neutral-300 rounded-lg"
                   />

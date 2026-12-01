@@ -3,7 +3,12 @@ import { addDoc, collection, deleteDoc, doc, serverTimestamp, updateDoc } from '
 import { Pencil, Plus, Search, Trash2, Users, X } from 'lucide-react';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
 import { useAuth } from '../../contexts/AuthContext';
-import { validateCpfOrCnpj, type CnpjLookupResult } from '../../lib/brDocuments';
+import {
+  formatBrazilianPhoneMask,
+  normalizeCnpjDigits,
+  validateCpfOrCnpj,
+  type CnpjLookupResult,
+} from '../../lib/brDocuments';
 import {
   CnpjInfoCard,
   CpfLookupConsentBox,
@@ -62,7 +67,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
     setDocumentNum(c.document || '');
     setCepLookup('');
     setCnpjInfo(null);
-    setPhone(c.phone || '');
+    setPhone(formatBrazilianPhoneMask(c.phone || ''));
     setEmail(c.email || '');
     setCity(c.city || '');
     setStateUf(c.state || '');
@@ -75,7 +80,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
   const handleCnpjFound = (data: CnpjLookupResult) => {
     setCnpjInfo(data);
     setName(data.legalName);
-    if (data.phone) setPhone(data.phone);
+    if (data.phone) setPhone(formatBrazilianPhoneMask(data.phone));
     if (data.email) setEmail(data.email);
     if (data.city) setCity(data.city);
     if (data.state) setStateUf(data.state);
@@ -305,9 +310,12 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
                 <div>
                   <label className="block text-xs font-medium text-neutral-700 mb-1">WhatsApp / Telefone</label>
                   <input
-                    type="text"
+                    type="tel"
+                    inputMode="tel"
+                    autoComplete="tel"
+                    maxLength={15}
                     value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
+                    onChange={(e) => setPhone(formatBrazilianPhoneMask(e.target.value))}
                     placeholder="(11) 99999-9999"
                     className="w-full px-3 py-2 text-sm font-mono border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
                   />
@@ -315,10 +323,24 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
               </div>
 
               <CpfLookupConsentBox
-                cpf={documentNum.replace(/\D/g, '').length <= 11 ? documentNum : ''}
+                cpf={/^\d{1,11}$/.test(normalizeCnpjDigits(documentNum)) ? documentNum : ''}
                 getIdToken={getIdToken}
                 onResult={(res) => {
                   if (res.name) setName(res.name);
+                  if (res.phone && !phone.trim()) setPhone(formatBrazilianPhoneMask(res.phone));
+                  if (res.email && !email.trim()) setEmail(res.email);
+                  if (res.city && !city.trim()) setCity(res.city);
+                  if (res.state && !stateUf.trim()) setStateUf(res.state);
+                  if (res.cep && !cepLookup.trim()) setCepLookup(res.cep);
+                  const composedAddr = [
+                    res.street,
+                    res.number ? `nº ${res.number}` : '',
+                    res.neighborhood,
+                    res.cep ? `CEP ${res.cep}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(', ');
+                  if (composedAddr && !address.trim()) setAddress(composedAddr);
                 }}
               />
 

@@ -1,3 +1,8 @@
+export interface CnpjPartner {
+  name: string;
+  role: string;
+}
+
 export interface CnpjLookupResult {
   cnpj: string;
   legalName: string;
@@ -13,6 +18,13 @@ export interface CnpjLookupResult {
   city: string;
   state: string;
   primaryCnae: string;
+  openingDate?: string;
+  legalNature?: string;
+  companySize?: string;
+  shareCapital?: number;
+  branchType?: string;
+  secondaryCnaes?: string[];
+  partners?: CnpjPartner[];
   provider?: 'brasilapi';
 }
 
@@ -23,6 +35,14 @@ export interface CpfLookupResult {
   cpf: string;
   name?: string;
   birthDate?: string;
+  phone?: string;
+  email?: string;
+  cep?: string;
+  street?: string;
+  number?: string;
+  neighborhood?: string;
+  city?: string;
+  state?: string;
   message: string;
 }
 
@@ -30,8 +50,14 @@ export function normalizeCpfDigits(raw?: string): string {
   return (raw || '').replace(/\D/g, '').slice(0, 11);
 }
 
+/**
+ * Normalizes numeric and Receita Federal alphanumeric CNPJs (^[0-9A-Z]{12}[0-9]{2}$).
+ */
 export function normalizeCnpjDigits(raw?: string): string {
-  return (raw || '').replace(/\D/g, '').slice(0, 14);
+  return (raw || '')
+    .toUpperCase()
+    .replace(/[^0-9A-Z]/g, '')
+    .slice(0, 14);
 }
 
 export function formatCpfMask(raw?: string): string {
@@ -52,9 +78,35 @@ export function formatCnpjMask(raw?: string): string {
 }
 
 export function formatCpfOrCnpjMask(raw?: string): string {
-  const digits = (raw || '').replace(/\D/g, '').slice(0, 14);
-  if (digits.length <= 11) return formatCpfMask(digits);
-  return formatCnpjMask(digits);
+  const alnum = normalizeCnpjDigits(raw);
+  if (/[A-Z]/.test(alnum) || alnum.length > 11) {
+    return formatCnpjMask(alnum);
+  }
+  return formatCpfMask(alnum);
+}
+
+export function normalizePhoneDigits(raw?: string): string {
+  let digits = (raw || '').replace(/\D/g, '');
+  if ((digits.length === 12 || digits.length === 13) && digits.startsWith('55')) {
+    digits = digits.slice(2);
+  }
+  return digits.slice(0, 11);
+}
+
+/**
+ * Formats Brazilian mobile (11 digits: (11) 99999-9999) and landline (10 digits: (11) 3333-4444) numbers.
+ */
+export function formatBrazilianPhoneMask(raw?: string): string {
+  const d = normalizePhoneDigits(raw);
+  if (d.length === 0) return '';
+  if (d.length <= 2) return `(${d}`;
+  if (d.length <= 6) return `(${d.slice(0, 2)}) ${d.slice(2)}`;
+  const isMobile = d.length === 11 || d[2] === '9';
+  if (isMobile) {
+    if (d.length <= 7) return `(${d.slice(0, 2)}) ${d.slice(2)}`;
+    return `(${d.slice(0, 2)}) ${d.slice(2, 7)}-${d.slice(7, 11)}`;
+  }
+  return `(${d.slice(0, 2)}) ${d.slice(2, 6)}-${d.slice(6, 10)}`;
 }
 
 export function isValidCpf(raw?: string): boolean {
@@ -79,15 +131,19 @@ export function isValidCpf(raw?: string): boolean {
   return rem === Number(digits[10]);
 }
 
+/**
+ * Validates both traditional numeric CNPJs and Receita Federal alphanumeric CNPJs
+ * using the official ASCII-48 Modulo 11 check-digit rule.
+ */
 export function isValidCnpj(raw?: string): boolean {
-  const digits = normalizeCnpjDigits(raw);
-  if (digits.length !== 14) return false;
-  if (/^(\d)\1{13}$/.test(digits)) return false;
+  const normalized = normalizeCnpjDigits(raw);
+  if (!/^[0-9A-Z]{12}[0-9]{2}$/.test(normalized)) return false;
+  if (/^([0-9A-Z])\1{13}$/.test(normalized)) return false;
 
   const calcDigit = (slice: string, weights: number[]): number => {
     let total = 0;
     for (let i = 0; i < weights.length; i += 1) {
-      total += Number(slice[i]) * weights[i];
+      total += (slice.charCodeAt(i) - 48) * weights[i];
     }
     const mod = total % 11;
     return mod < 2 ? 0 : 11 - mod;
@@ -96,10 +152,10 @@ export function isValidCnpj(raw?: string): boolean {
   const w1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
   const w2 = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
 
-  const d1 = calcDigit(digits.slice(0, 12), w1);
-  if (d1 !== Number(digits[12])) return false;
-  const d2 = calcDigit(digits.slice(0, 13), w2);
-  return d2 === Number(digits[13]);
+  const d1 = calcDigit(normalized.slice(0, 12), w1);
+  if (d1 !== Number(normalized[12])) return false;
+  const d2 = calcDigit(normalized.slice(0, 13), w2);
+  return d2 === Number(normalized[13]);
 }
 
 export function validateCpfOrCnpj(raw?: string): {
@@ -107,18 +163,18 @@ export function validateCpfOrCnpj(raw?: string): {
   valid: boolean;
   error?: string;
 } {
-  const digits = (raw || '').replace(/\D/g, '');
-  if (digits.length === 0) return { kind: 'empty', valid: true };
-  if (digits.length === 11) {
-    const ok = isValidCpf(digits);
+  const normalized = normalizeCnpjDigits(raw);
+  if (normalized.length === 0) return { kind: 'empty', valid: true };
+  if (normalized.length === 11 && /^\d{11}$/.test(normalized)) {
+    const ok = isValidCpf(normalized);
     return {
       kind: 'cpf',
       valid: ok,
       error: ok ? undefined : 'CPF inválido. Verifique os dígitos verificadores.',
     };
   }
-  if (digits.length === 14) {
-    const ok = isValidCnpj(digits);
+  if (normalized.length === 14) {
+    const ok = isValidCnpj(normalized);
     return {
       kind: 'cnpj',
       valid: ok,
@@ -128,7 +184,7 @@ export function validateCpfOrCnpj(raw?: string): {
   return {
     kind: 'incomplete',
     valid: false,
-    error: 'Informe um CPF (11 dígitos) ou CNPJ (14 dígitos) completo.',
+    error: 'Informe um CPF (11 dígitos) ou CNPJ (14 caracteres) completo.',
   };
 }
 
@@ -136,12 +192,12 @@ export async function lookupCnpjData(
   rawCnpj: string,
   signal?: AbortSignal
 ): Promise<CnpjLookupResult> {
-  const digits = normalizeCnpjDigits(rawCnpj);
-  if (!isValidCnpj(digits)) {
-    throw new Error('CNPJ inválido. Verifique os 14 dígitos antes de consultar.');
+  const normalized = normalizeCnpjDigits(rawCnpj);
+  if (!isValidCnpj(normalized)) {
+    throw new Error('CNPJ inválido. Verifique os 14 caracteres e os dígitos verificadores antes de consultar.');
   }
 
-  const response = await fetch(`/api/cnpj/${digits}`, {
+  const response = await fetch(`/api/cnpj/${encodeURIComponent(normalized)}`, {
     method: 'GET',
     headers: { Accept: 'application/json' },
     signal,
@@ -159,7 +215,7 @@ export async function lookupCnpjData(
   }
 
   return {
-    cnpj: payload.cnpj || formatCnpjMask(digits),
+    cnpj: payload.cnpj || formatCnpjMask(normalized),
     legalName: payload.legalName,
     tradeName: payload.tradeName || '',
     registrationStatus: payload.registrationStatus || '',
@@ -173,6 +229,13 @@ export async function lookupCnpjData(
     city: payload.city || '',
     state: (payload.state || '').toUpperCase().slice(0, 2),
     primaryCnae: payload.primaryCnae || '',
+    openingDate: payload.openingDate || '',
+    legalNature: payload.legalNature || '',
+    companySize: payload.companySize || '',
+    shareCapital: typeof payload.shareCapital === 'number' ? payload.shareCapital : undefined,
+    branchType: payload.branchType || '',
+    secondaryCnaes: Array.isArray(payload.secondaryCnaes) ? payload.secondaryCnaes : [],
+    partners: Array.isArray(payload.partners) ? payload.partners : [],
     provider: payload.provider || 'brasilapi',
   };
 }
@@ -225,6 +288,14 @@ export async function lookupCpfData(params: {
     cpf: payload.cpf || formatCpfMask(digits),
     name: payload.name,
     birthDate: payload.birthDate,
+    phone: payload.phone,
+    email: payload.email,
+    cep: payload.cep,
+    street: payload.street,
+    number: payload.number,
+    neighborhood: payload.neighborhood,
+    city: payload.city,
+    state: payload.state,
     message: payload.message || 'CPF válido.',
   };
 }

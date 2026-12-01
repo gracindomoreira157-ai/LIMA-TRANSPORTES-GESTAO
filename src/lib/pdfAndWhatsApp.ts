@@ -4,24 +4,22 @@ import {
   FREIGHT_EXPENSE_CATEGORY_LABELS,
   FREIGHT_PAYMENT_STATUS_LABELS,
   FREIGHT_STATUS_LABELS,
+  MOVING_BUDGET_STATUS_LABELS,
   MOVING_PROPERTY_TYPE_LABELS,
-  MOVING_QUOTE_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
   QUOTE_STATUS_LABELS,
   formatBRL,
   formatDateBR,
   type Freight,
   type FreightExpense,
-  type MovingQuote,
+  type MovingBudget,
   type Quote,
   type Tenant,
 } from '../types/domain';
 import {
-  calculateMovingQuoteSubtotal,
-  createEmptyMovingAddress,
-  createEmptyMovingDetails,
-  createEmptyMovingPricing,
-} from './movingQuotes';
+  calculateMovingBudgetTotals,
+  formatMovingAddressFull,
+} from './movingBudgets';
 
 const autoTable =
   typeof autoTableImport === 'function'
@@ -142,40 +140,42 @@ export function generateQuotePdf(quote: Quote, tenant: Tenant) {
   doc.save(`Orcamento_${quote.code}_${quote.clientName.replace(/\s+/g, '_')}.pdf`);
 }
 
-export function generateMovingQuotePdf(
-  quote: MovingQuote,
+export function generateMovingBudgetPdf(
+  budget: MovingBudget,
   tenant: Tenant,
   options: { save?: boolean } = { save: true }
 ): jsPDF {
   const doc = new jsPDF();
-  const safeCode = quote.code || 'MUD-001';
-  const safeClientName = quote.clientName || 'Cliente';
-  const origin = { ...createEmptyMovingAddress(), ...(quote.originAddress || {}) };
-  const destination = { ...createEmptyMovingAddress(), ...(quote.destinationAddress || {}) };
-  const d = { ...createEmptyMovingDetails(), ...(quote.details || {}) };
-  const p = { ...createEmptyMovingPricing(), ...(quote.pricing || {}) };
+  const safeCode = budget.code || 'MUD-001';
+  const safeClientName = budget.clientName || 'Cliente';
 
   addPdfHeader(doc, tenant, 'ORÇAMENTO DE MUDANÇA', safeCode);
 
   const getLastY = (fallback: number) =>
     (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || fallback;
 
-  // 1. Dados do Cliente
+  // 1. Dados do Cliente e Condições
   doc.setTextColor(15, 23, 42);
   doc.setFontSize(10);
   doc.setFont('helvetica', 'bold');
-  doc.text('1. Dados do Cliente e Previsão', 14, 44);
+  doc.text('1. Dados do Cliente e Condições', 14, 44);
 
   autoTable(doc, {
     startY: 47,
     theme: 'grid',
     styles: { fontSize: 8.5, cellPadding: 2.5 },
     body: [
-      ['Cliente', safeClientName, 'Telefone / WhatsApp', quote.clientPhone || '-'],
-      ['CPF', quote.clientCpf || 'Não informado', 'Data Prevista', formatDateBR(quote.movingDate)],
+      ['Cliente', safeClientName, 'Telefone / WhatsApp', budget.clientPhone || '-'],
+      ['CPF / CNPJ', budget.clientDocument || 'Não informado', 'Data da Mudança', formatDateBR(budget.movingDate)],
       [
-        'Status do Orçamento',
-        MOVING_QUOTE_STATUS_LABELS[quote.status] || quote.status || 'Em elaboração',
+        'Forma de Pagamento',
+        PAYMENT_METHOD_LABELS[budget.paymentMethod] || 'Pix',
+        'Validade da Proposta',
+        formatDateBR(budget.validUntil),
+      ],
+      [
+        'Status',
+        MOVING_BUDGET_STATUS_LABELS[budget.status] || budget.status,
         'Código',
         safeCode,
       ],
@@ -183,19 +183,31 @@ export function generateMovingQuotePdf(
   });
 
   // 2. Endereços de Origem e Destino
-  const y1 = getLastY(80);
+  const y1 = getLastY(84);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
   doc.setTextColor(15, 23, 42);
   doc.text('2. Endereços de Origem e Destino', 14, y1 + 8);
 
-  const formatAddrCell = (addr: MovingQuote['originAddress']) => {
-    const line1 = `${addr.street || '-'}, ${addr.number || 'S/N'}${addr.complement ? ' - ' + addr.complement : ''}`;
-    const line2 = `${addr.neighborhood || '-'} · ${addr.city || '-'}/${addr.state || '-'} · CEP ${addr.cep || '-'}`;
-    const propLabel = MOVING_PROPERTY_TYPE_LABELS[addr.propertyType] || 'Casa';
-    const line3 = `Imóvel: ${propLabel} · Andar: ${addr.floor || 'Térreo'} · Elevador: ${addr.hasElevator ? 'Sim' : 'Não'}`;
-    return `${line1}\n${line2}\n${line3}`;
-  };
+  const originText = formatMovingAddressFull({
+    address: budget.originAddress || '',
+    city: budget.originCity || '',
+    state: budget.originState || '',
+    cep: budget.originCep || '',
+    propertyType: budget.originPropertyType || 'casa',
+    floor: budget.originFloor || '',
+    hasElevator: Boolean(budget.originHasElevator),
+  });
+
+  const destText = formatMovingAddressFull({
+    address: budget.destinationAddress || '',
+    city: budget.destinationCity || '',
+    state: budget.destinationState || '',
+    cep: budget.destinationCep || '',
+    propertyType: budget.destinationPropertyType || 'casa',
+    floor: budget.destinationFloor || '',
+    hasElevator: Boolean(budget.destinationHasElevator),
+  });
 
   autoTable(doc, {
     startY: y1 + 11,
@@ -203,95 +215,105 @@ export function generateMovingQuotePdf(
     headStyles: { fillColor: [15, 18, 20], textColor: [255, 255, 255] },
     styles: { fontSize: 8.5, cellPadding: 3 },
     head: [['Endereço de Origem', 'Endereço de Destino']],
-    body: [[formatAddrCell(origin), formatAddrCell(destination)]],
+    body: [[originText, destText]],
   });
 
-  // 3. Detalhes da Mudança
+  // 3. Serviços e Inventário
   const y2 = getLastY(125);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
   doc.setTextColor(15, 23, 42);
-  doc.text('3. Inventário e Serviços Contratados', 14, y2 + 8);
+  doc.text('3. Serviços Contratados e Inventário', 14, y2 + 8);
 
   autoTable(doc, {
     startY: y2 + 11,
     theme: 'grid',
-    styles: { fontSize: 8, cellPadding: 2.2 },
+    styles: { fontSize: 8.5, cellPadding: 2.3 },
     body: [
-      ['Quartos', String(d.roomsCount), 'Caixas', String(d.boxesCount), 'Ajudantes', String(d.helpersCount)],
-      ['Sofás', String(d.sofasCount), 'Camas', String(d.bedsCount), 'Guarda-roupas', String(d.wardrobesCount)],
-      ['Geladeiras', String(d.fridgesCount), 'Máq. de lavar', String(d.washingMachinesCount), 'Mesas e cadeiras', String(d.tablesChairsCount)],
+      [
+        'Quartos',
+        String(budget.roomsCount || 0),
+        'Caixas estimadas',
+        String(budget.boxesCount || 0),
+        'Ajudantes',
+        String(budget.helpersCount || 0),
+      ],
       [
         'Desmontagem',
-        d.needsDisassembly ? 'Sim' : 'Não',
+        budget.needsDisassembly ? 'Sim' : 'Não',
         'Montagem',
-        d.needsAssembly ? 'Sim' : 'Não',
+        budget.needsAssembly ? 'Sim' : 'Não',
         'Embalagem',
-        d.needsPacking ? 'Sim' : 'Não',
+        budget.needsPacking ? 'Sim' : 'Não',
       ],
     ],
   });
 
-  let y3 = getLastY(170);
-  if (d.otherFurniture) {
+  let y3 = getLastY(155);
+  if (budget.inventorySummary) {
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(8.5);
     doc.setTextColor(15, 23, 42);
-    doc.text('Outros móveis:', 14, y3 + 6);
+    doc.text('Móveis / Inventário:', 14, y3 + 6);
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(71, 85, 105);
-    const otherLines = doc.splitTextToSize(d.otherFurniture, 155);
-    doc.text(otherLines, 42, y3 + 6);
-    y3 += 5 + otherLines.length * 4;
+    const invLines = doc.splitTextToSize(budget.inventorySummary, 180);
+    doc.text(invLines, 14, y3 + 11);
+    y3 += 10 + invLines.length * 4.2;
   }
 
-  // 4. Precificação
+  // 4. Composição de Preços
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
   doc.setTextColor(15, 23, 42);
-  doc.text('4. Composição de Preços', 14, y3 + 8);
+  doc.text('4. Composição de Valores', 14, y3 + 8);
 
-  const subtotal = calculateMovingQuoteSubtotal(p);
+  const totals = calculateMovingBudgetTotals(budget);
   autoTable(doc, {
     startY: y3 + 11,
     theme: 'striped',
     headStyles: { fillColor: [15, 18, 20], textColor: [255, 255, 255] },
-    styles: { fontSize: 8.5, cellPadding: 2.3 },
-    head: [['Item de Custo', 'Valor', 'Item de Custo', 'Valor']],
+    styles: { fontSize: 8.5, cellPadding: 2.4 },
+    head: [['Item', 'Valor', 'Item', 'Valor']],
     body: [
-      ['Transporte', formatBRL(p.transport), 'Taxa de escadas', formatBRL(p.stairsFee)],
-      ['Ajudantes', formatBRL(p.helpers), 'Pedágios', formatBRL(p.tolls)],
-      ['Embalagem', formatBRL(p.packing), 'Outros custos', formatBRL(p.otherCosts)],
-      ['Montagem e desmontagem', formatBRL(p.assemblyDisassembly), 'Desconto', `- ${formatBRL(p.discount)}`],
+      ['Transporte / Caminhão', formatBRL(budget.transportValue || 0), 'Taxa de Escadas', formatBRL(budget.stairsValue || 0)],
+      ['Equipe / Ajudantes', formatBRL(budget.helpersValue || 0), 'Pedágios', formatBRL(budget.tollsValue || 0)],
+      ['Embalagem e Materiais', formatBRL(budget.packingValue || 0), 'Outros Custos', formatBRL(budget.otherCostsValue || 0)],
+      ['Montagem e Desmontagem', formatBRL(budget.assemblyValue || 0), 'Desconto', `- ${formatBRL(budget.discountValue || 0)}`],
     ],
   });
 
-  const y4 = getLastY(235);
+  const y4 = getLastY(220);
   doc.setFillColor(248, 250, 252);
   doc.setDrawColor(22, 163, 74);
-  doc.rect(14, y4 + 5, 182, 20, 'FD');
+  doc.rect(14, y4 + 6, 182, 22, 'FD');
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
+  doc.setFontSize(8.5);
   doc.setTextColor(71, 85, 105);
-  doc.text(`Subtotal: ${formatBRL(subtotal)}  ·  Desconto: ${formatBRL(p.discount)}`, 18, y4 + 12);
+  doc.text(
+    `Subtotal: ${formatBRL(totals.subtotal)}  ·  Desconto: ${formatBRL(totals.discountValue)}`,
+    18,
+    y4 + 13
+  );
   doc.setFontSize(10);
-  doc.text('VALOR TOTAL DO ORÇAMENTO DE MUDANÇA', 18, y4 + 20);
+  doc.setTextColor(15, 23, 42);
+  doc.text('VALOR TOTAL DO ORÇAMENTO DE MUDANÇA', 18, y4 + 22);
 
-  doc.setFontSize(15);
+  doc.setFontSize(16);
   doc.setTextColor(22, 163, 74);
-  doc.text(formatBRL(p.totalValue), 192, y4 + 19, { align: 'right' });
+  doc.text(formatBRL(budget.totalValue ?? totals.totalValue), 192, y4 + 21, { align: 'right' });
 
-  if (d.additionalNotes) {
-    const notesY = y4 + 31;
-    if (notesY < 270) {
+  if (budget.notes) {
+    const notesY = y4 + 34;
+    if (notesY < 268) {
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(8.5);
       doc.setTextColor(15, 23, 42);
-      doc.text('Observações adicionais:', 14, notesY);
+      doc.text('Observações e Condições:', 14, notesY);
       doc.setFont('helvetica', 'normal');
       doc.setTextColor(71, 85, 105);
-      const splitNotes = doc.splitTextToSize(d.additionalNotes, 180);
+      const splitNotes = doc.splitTextToSize(budget.notes, 180);
       doc.text(splitNotes, 14, notesY + 5);
     }
   }
@@ -299,7 +321,7 @@ export function generateMovingQuotePdf(
   doc.setFontSize(8);
   doc.setTextColor(148, 163, 184);
   doc.text(
-    `LIMA TRANSPORTES GESTÃO · Emitido em ${new Date().toLocaleDateString('pt-BR')}`,
+    `${(tenant.companyName || 'LIMA TRANSPORTES GESTÃO').toUpperCase()} · Emitido em ${new Date().toLocaleDateString('pt-BR')}`,
     14,
     287
   );
@@ -403,33 +425,45 @@ export function buildQuoteWhatsAppUrl(quote: Quote, tenant: Tenant): string {
   return phonePrefix ? `https://wa.me/${phonePrefix}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
 }
 
-export function buildMovingQuoteWhatsAppUrl(quote: MovingQuote, tenant: Tenant): string {
-  const digits = (quote.clientPhone || '').replace(/\D/g, '');
+export function buildMovingBudgetWhatsAppUrl(budget: MovingBudget, tenant: Tenant): string {
+  const digits = (budget.clientPhone || '').replace(/\D/g, '');
   const phonePrefix = digits.length >= 10 ? (digits.startsWith('55') ? digits : `55${digits}`) : '';
-  const o = { ...createEmptyMovingAddress(), ...(quote.originAddress || {}) };
-  const dest = { ...createEmptyMovingAddress(), ...(quote.destinationAddress || {}) };
-  const d = { ...createEmptyMovingDetails(), ...(quote.details || {}) };
-  const p = { ...createEmptyMovingPricing(), ...(quote.pricing || {}) };
 
   const services = [
-    d.needsDisassembly ? 'Desmontagem' : null,
-    d.needsAssembly ? 'Montagem' : null,
-    d.needsPacking ? 'Embalagem' : null,
-    d.helpersCount > 0 ? `${d.helpersCount} ajudante(s)` : null,
+    budget.needsDisassembly ? 'Desmontagem' : null,
+    budget.needsAssembly ? 'Montagem' : null,
+    budget.needsPacking ? 'Embalagem' : null,
+    budget.helpersCount > 0 ? `${budget.helpersCount} ajudante(s)` : null,
   ].filter(Boolean);
+
+  const originDesc = [
+    budget.originAddress,
+    [budget.originCity, budget.originState].filter(Boolean).join('/'),
+  ]
+    .filter(Boolean)
+    .join(' - ');
+
+  const destDesc = [
+    budget.destinationAddress,
+    [budget.destinationCity, budget.destinationState].filter(Boolean).join('/'),
+  ]
+    .filter(Boolean)
+    .join(' - ');
 
   const text = [
     `*${(tenant.companyName || 'LIMA TRANSPORTES').toUpperCase()}*`,
-    `Orçamento de Mudança: *${quote.code}*`,
-    `Cliente: ${quote.clientName}`,
-    `Data prevista: ${formatDateBR(quote.movingDate)}`,
-    `Origem: ${o.street || ''}, ${o.number || 'S/N'} - ${o.city || ''}/${o.state || ''} (${MOVING_PROPERTY_TYPE_LABELS[o.propertyType] || 'Casa'}, Elevador: ${o.hasElevator ? 'Sim' : 'Não'})`,
-    `Destino: ${dest.street || ''}, ${dest.number || 'S/N'} - ${dest.city || ''}/${dest.state || ''} (${MOVING_PROPERTY_TYPE_LABELS[dest.propertyType] || 'Casa'}, Elevador: ${dest.hasElevator ? 'Sim' : 'Não'})`,
-    `Detalhes: ${d.roomsCount} quarto(s), ${d.boxesCount} caixa(s)`,
+    `Orçamento de Mudança: *${budget.code}*`,
+    `Cliente: ${budget.clientName}`,
+    `Data prevista: ${formatDateBR(budget.movingDate)}`,
+    `Validade: ${formatDateBR(budget.validUntil)}`,
+    `Origem: ${originDesc || '-'} (${MOVING_PROPERTY_TYPE_LABELS[budget.originPropertyType] || 'Casa'}, Elevador: ${budget.originHasElevator ? 'Sim' : 'Não'})`,
+    `Destino: ${destDesc || '-'} (${MOVING_PROPERTY_TYPE_LABELS[budget.destinationPropertyType] || 'Casa'}, Elevador: ${budget.destinationHasElevator ? 'Sim' : 'Não'})`,
+    `Detalhes: ${budget.roomsCount} quarto(s), ${budget.boxesCount} caixa(s)`,
     services.length > 0 ? `Serviços: ${services.join(', ')}` : null,
-    `Valor Total: *${formatBRL(p.totalValue)}*`,
-    `Status: ${MOVING_QUOTE_STATUS_LABELS[quote.status] || quote.status}`,
-    d.additionalNotes ? `Obs: ${d.additionalNotes}` : null,
+    `Pagamento: ${PAYMENT_METHOD_LABELS[budget.paymentMethod] || 'Pix'}`,
+    `Valor Total: *${formatBRL(budget.totalValue)}*`,
+    `Status: ${MOVING_BUDGET_STATUS_LABELS[budget.status] || budget.status}`,
+    budget.notes ? `Obs: ${budget.notes}` : null,
   ]
     .filter(Boolean)
     .join('\n');

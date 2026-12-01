@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Truck } from 'lucide-react';
+import { ShieldCheck, Truck } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SubscriberWorkspace } from './components/SubscriberWorkspace';
@@ -25,6 +25,7 @@ const AppRouter: React.FC = () => {
   } = useAuth();
 
   const [pathname, setPathname] = useState<string>(() => window.location.pathname || '/');
+  const [adminViewCompany, setAdminViewCompany] = useState(false);
 
   useEffect(() => {
     const handlePopState = () => {
@@ -117,7 +118,33 @@ const AppRouter: React.FC = () => {
   }
 
   if (destination === 'platform_console') {
-    return <SuperadminPanel />;
+    if (adminViewCompany && tenant) {
+      return (
+        <div className="min-h-screen flex flex-col">
+          <div className="bg-neutral-950 text-white px-4 py-2 border-b border-neutral-800 flex items-center justify-between text-xs">
+            <span className="inline-flex items-center gap-2 font-medium text-neutral-300">
+              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              Modo Transportadora ({tenant.companyName})
+            </span>
+            <button
+              type="button"
+              onClick={() => setAdminViewCompany(false)}
+              className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-md transition-colors"
+            >
+              Voltar ao Painel Superadmin
+            </button>
+          </div>
+          <div className="flex-1">
+            <SubscriberWorkspace />
+          </div>
+        </div>
+      );
+    }
+    return (
+      <SuperadminPanel
+        onSwitchToCompanyWorkspace={tenant ? () => setAdminViewCompany(true) : undefined}
+      />
+    );
   }
 
   if (destination === 'subscriber_workspace') {

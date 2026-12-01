@@ -10,6 +10,7 @@ import {
   LogOut,
   Menu,
   Truck,
+  UserCircle,
   UserCog,
   Users,
   Wallet,
@@ -26,7 +27,7 @@ import {
   type Freight,
   type FreightExpense,
   type GeneralExpense,
-  type MovingQuote,
+  type MovingBudget,
   type Quote,
   type Receivable,
   type Revenue,
@@ -37,9 +38,10 @@ import { ClientsView } from './subscriber/ClientsView';
 import { DashboardView } from './subscriber/DashboardView';
 import { FinancialView } from './subscriber/FinancialView';
 import { FreightsView } from './subscriber/FreightsView';
-import { MovingQuotesView } from './subscriber/MovingQuotesView';
+import { MovingBudgetsView } from './subscriber/MovingBudgetsView';
 import { QuotesView } from './subscriber/QuotesView';
 import { ReportsView } from './subscriber/ReportsView';
+import { AccountProfileView } from './common/AccountProfileView';
 import { TeamView } from './subscriber/TeamView';
 import { VehiclesView } from './subscriber/VehiclesView';
 
@@ -53,7 +55,8 @@ type SubscriberTab =
   | 'financeiro'
   | 'relatorios'
   | 'equipe'
-  | 'assinatura';
+  | 'assinatura'
+  | 'perfil';
 
 const NAV_ITEMS: {
   id: SubscriberTab;
@@ -72,6 +75,7 @@ const NAV_ITEMS: {
   { id: 'relatorios', moduleKey: 'reports', label: 'Relatórios de Lucro', icon: BarChart3, operational: true },
   { id: 'equipe', moduleKey: 'team', label: 'Equipe e Permissões', icon: UserCog, operational: true },
   { id: 'assinatura', moduleKey: 'billing', label: 'Planos, Pagamento e Suporte', icon: CreditCard, operational: false },
+  { id: 'perfil', moduleKey: 'billing', label: 'Meu Perfil', icon: UserCircle, operational: false },
 ];
 
 export const SubscriberWorkspace: React.FC = () => {
@@ -96,7 +100,7 @@ export const SubscriberWorkspace: React.FC = () => {
   const [freights, setFreights] = useState<Freight[]>([]);
   const [freightExpenses, setFreightExpenses] = useState<FreightExpense[]>([]);
   const [quotes, setQuotes] = useState<Quote[]>([]);
-  const [movingQuotes, setMovingQuotes] = useState<MovingQuote[]>([]);
+  const [movingBudgets, setMovingBudgets] = useState<MovingBudget[]>([]);
   const [revenues, setRevenues] = useState<Revenue[]>([]);
   const [generalExpenses, setGeneralExpenses] = useState<GeneralExpense[]>([]);
   const [receivables, setReceivables] = useState<Receivable[]>([]);
@@ -123,7 +127,7 @@ export const SubscriberWorkspace: React.FC = () => {
   const visibleNavItems = useMemo(
     () =>
       NAV_ITEMS.filter((item) => {
-        if (item.id === 'assinatura') return true;
+        if (item.id === 'assinatura' || item.id === 'perfil') return true;
         return canAccessModule(item.moduleKey);
       }),
     [canAccessModule]
@@ -132,11 +136,16 @@ export const SubscriberWorkspace: React.FC = () => {
   // Enforce route protection when subscription is expired/blocked OR user lacks module permission
   useEffect(() => {
     if (isSubscriptionBlocked) {
-      if (activeTab !== 'assinatura') setActiveTab('assinatura');
+      if (activeTab !== 'assinatura' && activeTab !== 'perfil') setActiveTab('assinatura');
       return;
     }
     const currentNav = NAV_ITEMS.find((n) => n.id === activeTab);
-    if (currentNav && currentNav.id !== 'assinatura' && !canAccessModule(currentNav.moduleKey)) {
+    if (
+      currentNav &&
+      currentNav.id !== 'assinatura' &&
+      currentNav.id !== 'perfil' &&
+      !canAccessModule(currentNav.moduleKey)
+    ) {
       const firstAllowed = visibleNavItems[0]?.id || 'assinatura';
       setActiveTab(firstAllowed);
     }
@@ -240,21 +249,21 @@ export const SubscriberWorkspace: React.FC = () => {
       );
       unsubs.push(
         onSnapshot(
-          makeTenantQuery('movingQuotes'),
+          makeTenantQuery('movingBudgets'),
           (snap) => {
             const rows = snap.docs.map((d) => ({
               id: d.id,
-              ...(d.data() as Omit<MovingQuote, 'id'>),
+              ...(d.data() as Omit<MovingBudget, 'id'>),
             }));
             rows.sort((a, b) => (b.movingDate || '').localeCompare(a.movingDate || ''));
-            setMovingQuotes(rows);
+            setMovingBudgets(rows);
           },
-          (err) => handleFirestoreError(err, OperationType.LIST, `tenants/${tid}/movingQuotes`)
+          (err) => handleFirestoreError(err, OperationType.LIST, `tenants/${tid}/movingBudgets`)
         )
       );
     } else {
       setQuotes([]);
-      setMovingQuotes([]);
+      setMovingBudgets([]);
     }
 
     if (allowFinancial) {
@@ -354,7 +363,8 @@ export const SubscriberWorkspace: React.FC = () => {
   }
 
   const currentPlan = plans.find((p) => p.id === tenant.planId);
-  const effectiveTab: SubscriberTab = isSubscriptionBlocked ? 'assinatura' : activeTab;
+  const effectiveTab: SubscriberTab =
+    isSubscriptionBlocked && activeTab !== 'perfil' ? 'assinatura' : activeTab;
   const activeNav = NAV_ITEMS.find((n) => n.id === effectiveTab);
 
   const handleSelectTab = (tab: SubscriberTab, operational: boolean) => {
@@ -425,8 +435,21 @@ export const SubscriberWorkspace: React.FC = () => {
           })}
         </nav>
 
-        <div className="p-4 border-t border-neutral-800">
-          <div className="text-[11px] text-neutral-400 truncate mb-2">{firebaseUser.email}</div>
+        <div className="p-4 border-t border-neutral-800 space-y-1.5">
+          <button
+            type="button"
+            onClick={() => handleSelectTab('perfil', false)}
+            className={`w-full text-left px-2.5 py-2 rounded-lg transition-colors ${
+              effectiveTab === 'perfil'
+                ? 'bg-neutral-800 text-white'
+                : 'hover:bg-neutral-900 text-neutral-300'
+            }`}
+          >
+            <div className="text-xs font-semibold text-white truncate">
+              {userProfile?.displayName || firebaseUser.displayName || 'Minha Conta'}
+            </div>
+            <div className="text-[11px] text-neutral-400 truncate">{firebaseUser.email}</div>
+          </button>
           <button
             type="button"
             onClick={() => void logout()}
@@ -523,10 +546,23 @@ export const SubscriberWorkspace: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <span className="hidden sm:inline text-xs text-neutral-500">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="hidden md:inline text-xs text-neutral-500">
               {tenant.companyName} · {currentPlan?.name || tenant.planId}
             </span>
+            <button
+              type="button"
+              onClick={() => handleSelectTab('perfil', false)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                effectiveTab === 'perfil'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-white border-neutral-200 text-neutral-700 hover:bg-neutral-100'
+              }`}
+              title="Editar perfil da conta"
+            >
+              <UserCircle className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Meu Perfil</span>
+            </button>
             {!isSubscriptionBlocked && allowFreights && effectiveTab !== 'fretes' && (
               <button
                 type="button"
@@ -560,8 +596,8 @@ export const SubscriberWorkspace: React.FC = () => {
                   receivables={receivables}
                   clients={clients}
                   vehicles={vehicles}
-                  movingQuotes={movingQuotes}
-                  canAccessMovingQuotes={allowQuotes}
+                  movingBudgets={movingBudgets}
+                  canAccessMovingBudgets={allowQuotes}
                   onNavigate={(t) => setActiveTab(t as SubscriberTab)}
                 />
               )}
@@ -604,14 +640,13 @@ export const SubscriberWorkspace: React.FC = () => {
                 />
               )}
               {effectiveTab === 'orcamentos-mudancas' && allowQuotes && (
-                <MovingQuotesView
+                <MovingBudgetsView
                   tenant={tenant}
                   ownerUid={tenant.ownerUid || firebaseUser.uid}
-                  movingQuotes={movingQuotes}
+                  movingBudgets={movingBudgets}
                   clients={clients}
                   nextFreightNumber={freights.length + 1}
                   canConvertToFreight={allowFreights}
-                  canCreateClient={allowClients}
                   onConvertedToFreight={() => setActiveTab('fretes')}
                 />
               )}
@@ -645,6 +680,7 @@ export const SubscriberWorkspace: React.FC = () => {
                   canManageBilling={canAccessModule('billing')}
                 />
               )}
+              {effectiveTab === 'perfil' && <AccountProfileView />}
             </>
           )}
         </main>

@@ -9,7 +9,7 @@ import {
   YAxis,
 } from 'recharts';
 import { ArrowUpRight, Calculator, DollarSign, FileText, Truck, Users } from 'lucide-react';
-import { computeMovingQuoteDashboardMetrics } from '../../lib/movingQuotes';
+import { computeMovingBudgetDashboardMetrics } from '../../lib/movingBudgets';
 import {
   FREIGHT_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
@@ -19,7 +19,7 @@ import {
   type Freight,
   type FreightExpense,
   type GeneralExpense,
-  type MovingQuote,
+  type MovingBudget,
   type Receivable,
   type Revenue,
   type Vehicle,
@@ -33,8 +33,8 @@ interface DashboardViewProps {
   receivables: Receivable[];
   clients: Client[];
   vehicles: Vehicle[];
-  movingQuotes?: MovingQuote[];
-  canAccessMovingQuotes?: boolean;
+  movingBudgets?: MovingBudget[];
+  canAccessMovingBudgets?: boolean;
   onNavigate: (tab: string) => void;
 }
 
@@ -46,8 +46,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   receivables,
   clients,
   vehicles,
-  movingQuotes = [],
-  canAccessMovingQuotes = false,
+  movingBudgets = [],
+  canAccessMovingBudgets = false,
   onNavigate,
 }) => {
   const totalFreightRevenue = freights
@@ -99,7 +99,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const recentFreights = freights.slice(0, 5);
   const pendingReceivables = receivables.filter((r) => r.status !== 'paid').slice(0, 5);
   const activeVehicles = vehicles.filter((v) => v.status !== 'maintenance').length;
-  const movingMetrics = computeMovingQuoteDashboardMetrics(movingQuotes);
+  const movingMetrics = computeMovingBudgetDashboardMetrics(movingBudgets);
 
   return (
     <div className="space-y-6">
@@ -166,8 +166,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </div>
 
-      {/* Moving Quotes KPIs */}
-      {canAccessMovingQuotes && (
+      {/* Moving Budgets KPIs */}
+      {canAccessMovingBudgets && (
         <div className="bg-white border border-neutral-200 rounded-xl p-5 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex items-center gap-2">

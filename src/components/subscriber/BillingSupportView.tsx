@@ -20,7 +20,11 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
-import { validateCpfOrCnpj, type CnpjLookupResult } from '../../lib/brDocuments';
+import {
+  formatBrazilianPhoneMask,
+  validateCpfOrCnpj,
+  type CnpjLookupResult,
+} from '../../lib/brDocuments';
 import { CnpjInfoCard, DocumentLookupField, QuickCepField } from '../common/DocumentCepTools';
 import {
   PAYMENT_METHOD_LABELS,
@@ -57,12 +61,15 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
   const [invoices, setInvoices] = useState<SubscriptionInvoice[]>([]);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
 
-  const [mpConfigured, setMpConfigured] = useState<boolean | null>(null);
-  const [mpBusy, setMpBusy] = useState(false);
-  const [mpMessage, setMpMessage] = useState<string | null>(null);
-  const [mpError, setMpError] = useState<string | null>(null);
-  const [mpCheckoutUrl, setMpCheckoutUrl] = useState<string | null>(null);
-  const [lastPreapprovalId, setLastPreapprovalId] = useState<string>(tenant.mpPreapprovalId || '');
+  const [ipConfigured, setIpConfigured] = useState<boolean | null>(null);
+  const [ipBusy, setIpBusy] = useState(false);
+  const [ipMessage, setIpMessage] = useState<string | null>(null);
+  const [ipError, setIpError] = useState<string | null>(null);
+  const [ipCheckoutUrl, setIpCheckoutUrl] = useState<string | null>(null);
+  const [ipReceiptUrl, setIpReceiptUrl] = useState<string | null>(null);
+  const [lastOrderNsu, setLastOrderNsu] = useState<string>(tenant.infinitePayOrderNsu || '');
+  const [lastSlug, setLastSlug] = useState<string>(tenant.infinitePaySlug || '');
+  const [lastTransactionNsu, setLastTransactionNsu] = useState<string>('');
 
   // Support form
   const [subject, setSubject] = useState('');
@@ -76,7 +83,7 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
   const [cnpj, setCnpj] = useState(tenant.cnpj || '');
   const [companyCep, setCompanyCep] = useState('');
   const [cnpjInfo, setCnpjInfo] = useState<CnpjLookupResult | null>(null);
-  const [phone, setPhone] = useState(tenant.phone || '');
+  const [phone, setPhone] = useState(formatBrazilianPhoneMask(tenant.phone || ''));
   const [city, setCity] = useState(tenant.city || '');
   const [stateUf, setStateUf] = useState(tenant.state || '');
   const [savingCompany, setSavingCompany] = useState(false);
@@ -86,11 +93,20 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
   useEffect(() => {
     fetch('/api/health')
       .then((r) => r.json())
-      .then((d: { mercadopagoConfigured?: boolean }) => {
-        setMpConfigured(Boolean(d.mercadopagoConfigured));
+      .then((d: { infinitePayConfigured?: boolean }) => {
+        setIpConfigured(Boolean(d.infinitePayConfigured));
       })
-      .catch(() => setMpConfigured(false));
+      .catch(() => setIpConfigured(false));
   }, []);
+
+  useEffect(() => {
+    if (tenant.infinitePayOrderNsu && !lastOrderNsu) {
+      setLastOrderNsu(tenant.infinitePayOrderNsu);
+    }
+    if (tenant.infinitePaySlug && !lastSlug) {
+      setLastSlug(tenant.infinitePaySlug);
+    }
+  }, [tenant.infinitePayOrderNsu, tenant.infinitePaySlug, lastOrderNsu, lastSlug]);
 
   useEffect(() => {
     if (!firebaseUser || !canManageBilling) return;
@@ -127,14 +143,100 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
     };
   }, [firebaseUser, tenant.id, canManageBilling]);
 
-  const handleSubscribeMercadoPago = async (plan: Plan) => {
-    setMpBusy(true);
-    setMpError(null);
-    setMpMessage(null);
-    setMpCheckoutUrl(null);
+  const verifyInfinitePayPayment = async (
+    orderNsuToCheck: string,
+    slugToCheck = '',
+    txNsuToCheck = ''
+  ) => {
+    if (!orderNsuToCheck) {
+      setIpError('Nenhum pedido InfinitePay vinculado para consultar.');
+      return;
+    }
+    setIpBusy(true);
+    setIpError(null);
+    setIpMessage(null);
     try {
       const token = await getIdToken();
-      const res = await fetch('/api/mercadopago/create-subscription', {
+      const res = await fetch('/api/infinitepay/verify-payment', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          tenantId: tenant.id,
+          orderNsu: orderNsuToCheck,
+          slug: slugToCheck || undefined,
+          transactionNsu: txNsuToCheck || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        paymentStatus?: string;
+        paid?: boolean;
+        approved?: boolean;
+        captureMethod?: string | null;
+        syncedToFirestore?: boolean;
+        syncNote?: string | null;
+        error?: string;
+      };
+      if (!res.ok) {
+        setIpError(data.error || 'Falha ao consultar pagamento na InfinitePay.');
+        return;
+      }
+      const methodLabel = data.captureMethod ? ` via ${data.captureMethod.toUpperCase()}` : '';
+      setIpMessage(
+        `Status verificado no servidor pela InfinitePay: "${data.paymentStatus}" (${
+          data.approved || data.paid ? `Pagamento confirmado${methodLabel}` : 'Ainda não pago'
+        }). ${
+          data.syncedToFirestore
+            ? 'Plano liberado e sincronizado automaticamente!'
+            : data.syncNote || 'Aguardando processamento administrativo/webhook.'
+        }`
+      );
+    } catch {
+      setIpError('Erro de rede ao verificar status do pagamento.');
+    } finally {
+      setIpBusy(false);
+    }
+  };
+
+  // Detect return from InfinitePay Checkout redirect and verify server-side
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const params = new URLSearchParams(window.location.search);
+    const returnedOrderNsu = params.get('order_nsu') || '';
+    const returnedSlug = params.get('slug') || '';
+    const returnedTxNsu = params.get('transaction_nsu') || '';
+    const returnedReceipt = params.get('receipt_url') || '';
+
+    if (params.get('ip_return') === '1' && returnedOrderNsu) {
+      setLastOrderNsu(returnedOrderNsu);
+      if (returnedSlug) setLastSlug(returnedSlug);
+      if (returnedTxNsu) setLastTransactionNsu(returnedTxNsu);
+      if (returnedReceipt.startsWith('https://')) {
+        setIpReceiptUrl(returnedReceipt);
+      }
+      if (returnedOrderNsu.startsWith(`${tenant.id}__`)) {
+        void verifyInfinitePayPayment(returnedOrderNsu, returnedSlug, returnedTxNsu);
+      }
+      try {
+        window.history.replaceState({}, '', window.location.pathname);
+      } catch {
+        // Ignore history restrictions in sandboxed frames
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [firebaseUser, tenant.id]);
+
+  const handleSubscribeInfinitePay = async (plan: Plan) => {
+    setIpBusy(true);
+    setIpError(null);
+    setIpMessage(null);
+    setIpCheckoutUrl(null);
+    setIpReceiptUrl(null);
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/infinitepay/create-checkout', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -148,74 +250,32 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
         }),
       });
       const data = (await res.json()) as {
-        id?: string;
-        initPoint?: string;
+        orderNsu?: string;
+        slug?: string;
+        checkoutUrl?: string;
         error?: string;
       };
-      if (!res.ok || !data.initPoint) {
-        setMpError(
-          data.error || 'Não foi possível iniciar o checkout recorrente no Mercado Pago.'
+      if (!res.ok || !data.checkoutUrl) {
+        setIpError(
+          data.error || 'Não foi possível gerar o link de pagamento na InfinitePay.'
         );
         return;
       }
-      if (data.id) setLastPreapprovalId(data.id);
-      setMpCheckoutUrl(data.initPoint);
-      setMpMessage(
-        'Link de assinatura recorrente gerado pelo Mercado Pago. Conclua o pagamento no link abaixo e aguarde a confirmação do webhook.'
+      if (data.orderNsu) setLastOrderNsu(data.orderNsu);
+      if (data.slug) setLastSlug(data.slug);
+      setIpCheckoutUrl(data.checkoutUrl);
+      setIpMessage(
+        'Checkout seguro da InfinitePay gerado (Pix ou Cartão de Crédito). Conclua o pagamento no botão abaixo e clique em Verificar Pagamento ou aguarde a confirmação automática.'
       );
     } catch {
-      setMpError('Erro de conexão ao chamar o servidor de pagamentos.');
+      setIpError('Erro de conexão ao chamar o servidor de pagamentos.');
     } finally {
-      setMpBusy(false);
+      setIpBusy(false);
     }
   };
 
-  const handleCheckMpStatus = async () => {
-    if (!lastPreapprovalId) {
-      setMpError('Nenhuma assinatura Mercado Pago vinculada para consultar.');
-      return;
-    }
-    setMpBusy(true);
-    setMpError(null);
-    setMpMessage(null);
-    try {
-      const token = await getIdToken();
-      const res = await fetch('/api/mercadopago/verify-payment', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          tenantId: tenant.id,
-          preapprovalId: lastPreapprovalId,
-        }),
-      });
-      const data = (await res.json()) as {
-        mpStatus?: string;
-        approved?: boolean;
-        syncedToFirestore?: boolean;
-        syncNote?: string | null;
-        error?: string;
-      };
-      if (!res.ok) {
-        setMpError(data.error || 'Falha ao consultar assinatura no Mercado Pago.');
-        return;
-      }
-      setMpMessage(
-        `Status verificado no servidor via Mercado Pago: "${data.mpStatus}" (${
-          data.approved ? 'Pagamento confirmado' : 'Ainda não aprovado'
-        }). ${
-          data.syncedToFirestore
-            ? 'Assinatura sincronizada automaticamente!'
-            : data.syncNote || 'Aguardando processamento administrativo/webhook.'
-        }`
-      );
-    } catch {
-      setMpError('Erro de rede ao verificar status da assinatura.');
-    } finally {
-      setMpBusy(false);
-    }
+  const handleCheckIpStatus = async () => {
+    await verifyInfinitePayPayment(lastOrderNsu, lastSlug, lastTransactionNsu);
   };
 
   const handleSubmitTicket = async (e: React.FormEvent) => {
@@ -361,47 +421,60 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
               </div>
             </div>
 
-            {lastPreapprovalId && (
+            {lastOrderNsu && (
               <button
                 type="button"
-                disabled={mpBusy}
-                onClick={() => void handleCheckMpStatus()}
+                disabled={ipBusy}
+                onClick={() => void handleCheckIpStatus()}
                 className="inline-flex items-center gap-2 px-4 py-2.5 bg-neutral-800 hover:bg-neutral-700 text-white text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                Verificar Status Mercado Pago
+                Verificar Pagamento InfinitePay
               </button>
             )}
           </div>
 
-          {mpError && (
+          {ipError && (
             <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800">
-              {mpError}
+              {ipError}
             </div>
           )}
 
-          {mpMessage && (
+          {ipMessage && (
             <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2 text-xs text-emerald-900">
-              <p>{mpMessage}</p>
-              {mpCheckoutUrl && (
-                <a
-                  href={mpCheckoutUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg"
-                >
-                  Abrir Checkout Seguro do Mercado Pago
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
-              )}
+              <p>{ipMessage}</p>
+              <div className="flex flex-wrap items-center gap-2">
+                {ipCheckoutUrl && (
+                  <a
+                    href={ipCheckoutUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg"
+                  >
+                    Abrir Checkout Seguro da InfinitePay
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
+                {ipReceiptUrl && (
+                  <a
+                    href={ipReceiptUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-neutral-900 hover:bg-neutral-800 text-white font-semibold rounded-lg"
+                  >
+                    Ver Comprovante InfinitePay
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
             </div>
           )}
 
-          {mpConfigured === false && (
+          {ipConfigured === false && (
             <div className="p-4 rounded-xl bg-neutral-100 border border-neutral-200 text-xs text-neutral-700">
-              Integração recorrente Mercado Pago aguardando configuração das variáveis privadas{' '}
-              <code className="font-mono font-semibold">MERCADOPAGO_ACCESS_TOKEN</code> e{' '}
-              <code className="font-mono font-semibold">MERCADOPAGO_WEBHOOK_SECRET</code> no servidor.
+              Integração InfinitePay aguardando configuração da variável privada{' '}
+              <code className="font-mono font-semibold">INFINITEPAY_API_KEY</code> no servidor (e opcionalmente{' '}
+              <code className="font-mono font-semibold">INFINITEPAY_HANDLE</code>).
               Enquanto isso, pagamentos manuais via Pix/Transferência são confirmados diretamente pelo Superadministrador.
             </div>
           )}
@@ -455,19 +528,19 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
 
                   <button
                     type="button"
-                    disabled={mpBusy}
-                    onClick={() => void handleSubscribeMercadoPago(plan)}
+                    disabled={ipBusy}
+                    onClick={() => void handleSubscribeInfinitePay(plan)}
                     className={`mt-6 w-full py-2.5 px-4 text-xs font-semibold rounded-lg transition-colors ${
                       plan.id === 'profissional'
                         ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
                         : 'bg-neutral-950 hover:bg-neutral-800 text-white'
                     }`}
                   >
-                    {mpBusy
-                      ? 'Conectando ao Mercado Pago...'
+                    {ipBusy
+                      ? 'Conectando à InfinitePay...'
                       : isCurrent
-                      ? 'Renovar / Gerenciar via Mercado Pago'
-                      : `Assinar Plano ${plan.name} (Mercado Pago)`}
+                      ? 'Renovar Plano via InfinitePay'
+                      : `Assinar Plano ${plan.name} (InfinitePay)`}
                   </button>
                 </div>
               );
@@ -660,7 +733,7 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
               onCnpjFound={(data) => {
                 setCnpjInfo(data);
                 setCompanyName(data.legalName);
-                if (data.phone) setPhone(data.phone);
+                if (data.phone) setPhone(formatBrazilianPhoneMask(data.phone));
                 if (data.city) setCity(data.city);
                 if (data.state) setStateUf(data.state);
                 if (data.cep) setCompanyCep(data.cep);
@@ -693,9 +766,13 @@ export const BillingSupportView: React.FC<BillingSupportViewProps> = ({
               <div>
                 <label className="block text-xs font-medium text-neutral-700 mb-1">Telefone</label>
                 <input
-                  type="text"
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  maxLength={15}
                   value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
+                  onChange={(e) => setPhone(formatBrazilianPhoneMask(e.target.value))}
+                  placeholder="(11) 99999-9999"
                   className="w-full px-3 py-2 text-sm font-mono border border-neutral-300 rounded-lg"
                 />
               </div>

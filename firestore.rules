@@ -35,7 +35,8 @@ service cloud.firestore {
     }
 
     function isSuperAdminEmail() {
-      return isVerifiedUser() && request.auth.token.email == 'gracindomoreira157@gmail.com';
+      return isVerifiedUser()
+        && request.auth.token.email in ['gracindomoreira157@gmail.com', 'vivendodemotos@gmail.com'];
     }
 
     function isSuperAdmin() {
@@ -47,15 +48,30 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/platformAdmins/$(request.auth.uid));
     }
 
+    function isPlatformAdminDataActive(p) {
+      return p.active == true;
+    }
+
+    function platformAdminDataHasPerm(p, perm) {
+      return p.active == true
+        && p.permissions is map
+        && perm in p.permissions
+        && p.permissions[perm] == true;
+    }
+
     function isPlatformAdmin() {
       return isVerifiedUser()
         && exists(/databases/$(database)/documents/platformAdmins/$(request.auth.uid))
-        && platformAdminDoc().data.active == true;
+        && isPlatformAdminDataActive(platformAdminDoc().data);
     }
 
     function hasPlatformPerm(perm) {
       return isSuperAdmin()
-        || (isPlatformAdmin() && platformAdminDoc().data.permissions[perm] == true);
+        || (
+          isVerifiedUser()
+          && exists(/databases/$(database)/documents/platformAdmins/$(request.auth.uid))
+          && platformAdminDataHasPerm(platformAdminDoc().data, perm)
+        );
     }
 
     function isOwner(userId) {
@@ -76,45 +92,74 @@ service cloud.firestore {
         && tenantDoc(tenantId).data.ownerUid == request.auth.uid;
     }
 
+    function isMemberDataActiveForTenant(m, tenantId) {
+      return m.active == true && m.tenantId == tenantId;
+    }
+
+    function memberDataHasModulePerm(m, tenantId, moduleKey) {
+      return m.active == true
+        && m.tenantId == tenantId
+        && (
+          m.role == 'COMPANY_OWNER'
+          || (
+            m.permissions is map
+            && moduleKey in m.permissions
+            && m.permissions[moduleKey] == true
+          )
+        );
+    }
+
     function isActiveTenantMember(tenantId) {
       return isVerifiedUser()
         && exists(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid))
-        && memberDoc(tenantId).data.active == true
-        && memberDoc(tenantId).data.tenantId == tenantId;
+        && isMemberDataActiveForTenant(memberDoc(tenantId).data, tenantId);
     }
 
     function hasTenantModulePerm(tenantId, moduleKey) {
       return isTenantOwner(tenantId)
         || (
-          isActiveTenantMember(tenantId)
+          isVerifiedUser()
+          && exists(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid))
+          && memberDataHasModulePerm(memberDoc(tenantId).data, tenantId, moduleKey)
+        );
+    }
+
+    function tenantDataIsOperational(t) {
+      return (
+          t.status == 'trial'
           && (
-            memberDoc(tenantId).data.role == 'COMPANY_OWNER'
-            || (
-              memberDoc(tenantId).data.permissions is map
-              && moduleKey in memberDoc(tenantId).data.permissions
-              && memberDoc(tenantId).data.permissions[moduleKey] == true
-            )
+            ('trialEndAt' in t && t.trialEndAt is timestamp && t.trialEndAt > request.time)
+            || ('accessExpiresAt' in t && t.accessExpiresAt is timestamp && t.accessExpiresAt > request.time)
           )
+        )
+        || (
+          t.status == 'active'
+          && 'accessExpiresAt' in t
+          && t.accessExpiresAt is timestamp
+          && t.accessExpiresAt > request.time
         );
     }
 
     function isTenantOperational(tenantId) {
       return exists(/databases/$(database)/documents/tenants/$(tenantId))
+        && tenantDataIsOperational(tenantDoc(tenantId).data);
+    }
+
+    function tenantDataAllowsModule(t, tenantId, moduleKey) {
+      return tenantDataIsOperational(t)
         && (
-          (
-            tenantDoc(tenantId).data.status == 'trial'
-            && (
-              ('trialEndAt' in tenantDoc(tenantId).data && tenantDoc(tenantId).data.trialEndAt is timestamp && tenantDoc(tenantId).data.trialEndAt > request.time)
-              || ('accessExpiresAt' in tenantDoc(tenantId).data && tenantDoc(tenantId).data.accessExpiresAt is timestamp && tenantDoc(tenantId).data.accessExpiresAt > request.time)
-            )
-          )
+          t.ownerUid == request.auth.uid
           || (
-            tenantDoc(tenantId).data.status == 'active'
-            && 'accessExpiresAt' in tenantDoc(tenantId).data
-            && tenantDoc(tenantId).data.accessExpiresAt is timestamp
-            && tenantDoc(tenantId).data.accessExpiresAt > request.time
+            exists(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid))
+            && memberDataHasModulePerm(memberDoc(tenantId).data, tenantId, moduleKey)
           )
         );
+    }
+
+    function canOperateTenantModule(tenantId, moduleKey) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/tenants/$(tenantId))
+        && tenantDataAllowsModule(tenantDoc(tenantId).data, tenantId, moduleKey);
     }
 
     function isValidPaymentMethod(m) {
@@ -150,7 +195,7 @@ service cloud.firestore {
     // --- Validation Blueprints ---
     function isValidPlan(data) {
       return data.keys().hasAll(['id', 'name', 'tagline', 'priceMonthly', 'currency', 'maxVehicles', 'maxFreightsPerMonth', 'features', 'active', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'name', 'tagline', 'priceMonthly', 'currency', 'maxVehicles', 'maxFreightsPerMonth', 'features', 'mpPreapprovalPlanId', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'tagline', 'priceMonthly', 'currency', 'maxVehicles', 'maxFreightsPerMonth', 'features', 'infinitePayPlanCode', 'mpPreapprovalPlanId', 'active', 'updatedAt'])
         && data.id in ['basico', 'profissional']
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 60
         && data.tagline is string && data.tagline.size() <= 140
@@ -159,6 +204,7 @@ service cloud.firestore {
         && data.maxVehicles is number && data.maxVehicles >= 1 && data.maxVehicles <= 100000
         && data.maxFreightsPerMonth is number && data.maxFreightsPerMonth >= 1 && data.maxFreightsPerMonth <= 1000000
         && data.features is list && data.features.size() >= 1 && data.features.size() <= 12 && data.features[0] is string && data.features[0].size() <= 120
+        && (!('infinitePayPlanCode' in data) || (data.infinitePayPlanCode is string && data.infinitePayPlanCode.size() <= 128))
         && (!('mpPreapprovalPlanId' in data) || (data.mpPreapprovalPlanId is string && data.mpPreapprovalPlanId.size() <= 128))
         && data.active is bool
         && data.updatedAt is timestamp;
@@ -215,7 +261,7 @@ service cloud.firestore {
 
     function isValidTenant(data) {
       return data.keys().hasAll(['id', 'ownerUid', 'ownerEmail', 'companyName', 'planId', 'status', 'trialStartAt', 'trialEndAt', 'trialEndsAt', 'currentPeriodEnd', 'accessExpiresAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerUid', 'ownerEmail', 'companyName', 'cnpj', 'phone', 'city', 'state', 'planId', 'status', 'trialStartAt', 'trialEndAt', 'trialEndsAt', 'currentPeriodEnd', 'accessExpiresAt', 'blockedReason', 'mpPreapprovalId', 'mpStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'ownerEmail', 'companyName', 'cnpj', 'phone', 'city', 'state', 'planId', 'status', 'trialStartAt', 'trialEndAt', 'trialEndsAt', 'currentPeriodEnd', 'accessExpiresAt', 'blockedReason', 'infinitePayOrderNsu', 'infinitePaySlug', 'infinitePayStatus', 'mpPreapprovalId', 'mpStatus', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.ownerUid)
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 160
@@ -232,6 +278,9 @@ service cloud.firestore {
         && data.currentPeriodEnd is string && data.currentPeriodEnd.size() <= 32
         && data.accessExpiresAt is timestamp
         && (!('blockedReason' in data) || (data.blockedReason is string && data.blockedReason.size() <= 240))
+        && (!('infinitePayOrderNsu' in data) || (data.infinitePayOrderNsu is string && data.infinitePayOrderNsu.size() <= 128))
+        && (!('infinitePaySlug' in data) || (data.infinitePaySlug is string && data.infinitePaySlug.size() <= 128))
+        && (!('infinitePayStatus' in data) || (data.infinitePayStatus is string && data.infinitePayStatus.size() <= 64))
         && (!('mpPreapprovalId' in data) || (data.mpPreapprovalId is string && data.mpPreapprovalId.size() <= 128))
         && (!('mpStatus' in data) || (data.mpStatus is string && data.mpStatus.size() <= 64))
         && data.createdAt is timestamp
@@ -376,75 +425,72 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidMovingAddress(addr) {
-      return addr is map
-        && addr.keys().hasAll(['cep', 'street', 'number', 'complement', 'neighborhood', 'city', 'state', 'propertyType', 'floor', 'hasElevator'])
-        && addr.keys().hasOnly(['cep', 'street', 'number', 'complement', 'neighborhood', 'city', 'state', 'propertyType', 'floor', 'hasElevator'])
-        && addr.cep is string && addr.cep.size() <= 16
-        && addr.street is string && addr.street.size() <= 160
-        && addr.number is string && addr.number.size() <= 24
-        && addr.complement is string && addr.complement.size() <= 100
-        && addr.neighborhood is string && addr.neighborhood.size() <= 100
-        && addr.city is string && addr.city.size() >= 1 && addr.city.size() <= 80
-        && addr.state is string && addr.state.size() <= 4
-        && addr.propertyType in ['casa', 'apartamento', 'comercial']
-        && addr.floor is string && addr.floor.size() <= 24
-        && addr.hasElevator is bool;
-    }
-
-    function isValidMovingDetails(d) {
-      return d is map
-        && d.keys().hasAll(['roomsCount', 'boxesCount', 'sofasCount', 'bedsCount', 'wardrobesCount', 'fridgesCount', 'washingMachinesCount', 'tablesChairsCount', 'otherFurniture', 'needsDisassembly', 'needsAssembly', 'needsPacking', 'helpersCount', 'additionalNotes'])
-        && d.keys().hasOnly(['roomsCount', 'boxesCount', 'sofasCount', 'bedsCount', 'wardrobesCount', 'fridgesCount', 'washingMachinesCount', 'tablesChairsCount', 'otherFurniture', 'needsDisassembly', 'needsAssembly', 'needsPacking', 'helpersCount', 'additionalNotes'])
-        && d.roomsCount is number && d.roomsCount >= 0 && d.roomsCount <= 1000
-        && d.boxesCount is number && d.boxesCount >= 0 && d.boxesCount <= 100000
-        && d.sofasCount is number && d.sofasCount >= 0 && d.sofasCount <= 1000
-        && d.bedsCount is number && d.bedsCount >= 0 && d.bedsCount <= 1000
-        && d.wardrobesCount is number && d.wardrobesCount >= 0 && d.wardrobesCount <= 1000
-        && d.fridgesCount is number && d.fridgesCount >= 0 && d.fridgesCount <= 1000
-        && d.washingMachinesCount is number && d.washingMachinesCount >= 0 && d.washingMachinesCount <= 1000
-        && d.tablesChairsCount is number && d.tablesChairsCount >= 0 && d.tablesChairsCount <= 1000
-        && d.otherFurniture is string && d.otherFurniture.size() <= 500
-        && d.needsDisassembly is bool
-        && d.needsAssembly is bool
-        && d.needsPacking is bool
-        && d.helpersCount is number && d.helpersCount >= 0 && d.helpersCount <= 100
-        && d.additionalNotes is string && d.additionalNotes.size() <= 1000;
-    }
-
-    function isValidMovingPricing(p) {
-      return p is map
-        && p.keys().hasAll(['transport', 'helpers', 'packing', 'assemblyDisassembly', 'stairsFee', 'tolls', 'otherCosts', 'discount', 'totalValue'])
-        && p.keys().hasOnly(['transport', 'helpers', 'packing', 'assemblyDisassembly', 'stairsFee', 'tolls', 'otherCosts', 'discount', 'totalValue'])
-        && p.transport is number && p.transport >= 0 && p.transport <= 100000000
-        && p.helpers is number && p.helpers >= 0 && p.helpers <= 100000000
-        && p.packing is number && p.packing >= 0 && p.packing <= 100000000
-        && p.assemblyDisassembly is number && p.assemblyDisassembly >= 0 && p.assemblyDisassembly <= 100000000
-        && p.stairsFee is number && p.stairsFee >= 0 && p.stairsFee <= 100000000
-        && p.tolls is number && p.tolls >= 0 && p.tolls <= 100000000
-        && p.otherCosts is number && p.otherCosts >= 0 && p.otherCosts <= 100000000
-        && p.discount is number && p.discount >= 0 && p.discount <= 100000000
-        && p.totalValue is number && p.totalValue >= 0 && p.totalValue <= 100000000;
-    }
-
-    function isValidMovingQuote(data) {
-      return data.keys().hasAll(['tenantId', 'ownerUid', 'code', 'clientName', 'clientPhone', 'movingDate', 'originAddress', 'destinationAddress', 'details', 'pricing', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerUid', 'code', 'clientName', 'clientPhone', 'clientCpf', 'movingDate', 'originAddress', 'destinationAddress', 'details', 'pricing', 'status', 'convertedFreightId', 'convertedFreightCode', 'convertedClientId', 'createdAt', 'updatedAt'])
+    function isValidMovingBudget(data) {
+      return data.keys().hasAll([
+          'tenantId', 'ownerUid', 'code', 'clientName', 'clientPhone',
+          'movingDate', 'validUntil', 'paymentMethod', 'status',
+          'originCep', 'originAddress', 'originCity', 'originState', 'originPropertyType', 'originFloor', 'originHasElevator',
+          'destinationCep', 'destinationAddress', 'destinationCity', 'destinationState', 'destinationPropertyType', 'destinationFloor', 'destinationHasElevator',
+          'roomsCount', 'boxesCount', 'helpersCount', 'needsDisassembly', 'needsAssembly', 'needsPacking',
+          'inventorySummary', 'notes',
+          'transportValue', 'helpersValue', 'packingValue', 'assemblyValue', 'stairsValue', 'tollsValue', 'otherCostsValue', 'discountValue', 'totalValue',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'ownerUid', 'code', 'clientId', 'clientName', 'clientPhone', 'clientDocument',
+          'movingDate', 'validUntil', 'paymentMethod', 'status',
+          'originCep', 'originAddress', 'originCity', 'originState', 'originPropertyType', 'originFloor', 'originHasElevator',
+          'destinationCep', 'destinationAddress', 'destinationCity', 'destinationState', 'destinationPropertyType', 'destinationFloor', 'destinationHasElevator',
+          'roomsCount', 'boxesCount', 'helpersCount', 'needsDisassembly', 'needsAssembly', 'needsPacking',
+          'inventorySummary', 'notes',
+          'transportValue', 'helpersValue', 'packingValue', 'assemblyValue', 'stairsValue', 'tollsValue', 'otherCostsValue', 'discountValue', 'totalValue',
+          'convertedFreightId', 'convertedFreightCode',
+          'createdAt', 'updatedAt'
+        ])
         && isValidId(data.tenantId)
         && isValidId(data.ownerUid)
         && data.code is string && data.code.size() >= 2 && data.code.size() <= 32
-        && data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 120
+        && (!('clientId' in data) || (data.clientId is string && data.clientId.size() <= 128))
+        && data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 120
         && data.clientPhone is string && data.clientPhone.size() <= 32
-        && (!('clientCpf' in data) || (data.clientCpf is string && data.clientCpf.size() <= 24))
+        && (!('clientDocument' in data) || (data.clientDocument is string && data.clientDocument.size() <= 24))
         && data.movingDate is string && data.movingDate.size() <= 32
-        && isValidMovingAddress(data.originAddress)
-        && isValidMovingAddress(data.destinationAddress)
-        && isValidMovingDetails(data.details)
-        && isValidMovingPricing(data.pricing)
+        && data.validUntil is string && data.validUntil.size() <= 32
+        && isValidPaymentMethod(data.paymentMethod)
         && data.status in ['draft', 'sent', 'awaiting_approval', 'approved', 'rejected', 'converted']
+        && data.originCep is string && data.originCep.size() <= 16
+        && data.originAddress is string && data.originAddress.size() <= 240
+        && data.originCity is string && data.originCity.size() <= 80
+        && data.originState is string && data.originState.size() <= 4
+        && data.originPropertyType in ['casa', 'apartamento', 'comercial']
+        && data.originFloor is string && data.originFloor.size() <= 24
+        && data.originHasElevator is bool
+        && data.destinationCep is string && data.destinationCep.size() <= 16
+        && data.destinationAddress is string && data.destinationAddress.size() <= 240
+        && data.destinationCity is string && data.destinationCity.size() <= 80
+        && data.destinationState is string && data.destinationState.size() <= 4
+        && data.destinationPropertyType in ['casa', 'apartamento', 'comercial']
+        && data.destinationFloor is string && data.destinationFloor.size() <= 24
+        && data.destinationHasElevator is bool
+        && data.roomsCount is number && data.roomsCount >= 0 && data.roomsCount <= 1000
+        && data.boxesCount is number && data.boxesCount >= 0 && data.boxesCount <= 100000
+        && data.helpersCount is number && data.helpersCount >= 0 && data.helpersCount <= 100
+        && data.needsDisassembly is bool
+        && data.needsAssembly is bool
+        && data.needsPacking is bool
+        && data.inventorySummary is string && data.inventorySummary.size() <= 1500
+        && data.notes is string && data.notes.size() <= 1000
+        && data.transportValue is number && data.transportValue >= 0 && data.transportValue <= 100000000
+        && data.helpersValue is number && data.helpersValue >= 0 && data.helpersValue <= 100000000
+        && data.packingValue is number && data.packingValue >= 0 && data.packingValue <= 100000000
+        && data.assemblyValue is number && data.assemblyValue >= 0 && data.assemblyValue <= 100000000
+        && data.stairsValue is number && data.stairsValue >= 0 && data.stairsValue <= 100000000
+        && data.tollsValue is number && data.tollsValue >= 0 && data.tollsValue <= 100000000
+        && data.otherCostsValue is number && data.otherCostsValue >= 0 && data.otherCostsValue <= 100000000
+        && data.discountValue is number && data.discountValue >= 0 && data.discountValue <= 100000000
+        && data.totalValue is number && data.totalValue >= 0 && data.totalValue <= 100000000
         && (!('convertedFreightId' in data) || (data.convertedFreightId is string && data.convertedFreightId.size() <= 128))
         && (!('convertedFreightCode' in data) || (data.convertedFreightCode is string && data.convertedFreightCode.size() <= 32))
-        && (!('convertedClientId' in data) || (data.convertedClientId is string && data.convertedClientId.size() <= 128))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -505,7 +551,7 @@ service cloud.firestore {
 
     function isValidSubscriptionInvoice(data) {
       return data.keys().hasAll(['tenantId', 'ownerUid', 'companyName', 'planId', 'amount', 'referenceMonth', 'dueDate', 'paymentMethod', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['tenantId', 'ownerUid', 'companyName', 'planId', 'amount', 'referenceMonth', 'dueDate', 'paidAt', 'paymentMethod', 'status', 'mpPaymentId', 'notes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'ownerUid', 'companyName', 'planId', 'amount', 'referenceMonth', 'dueDate', 'paidAt', 'paymentMethod', 'status', 'infinitePayTransactionNsu', 'infinitePaySlug', 'mpPaymentId', 'notes', 'createdAt', 'updatedAt'])
         && isValidId(data.tenantId)
         && isValidId(data.ownerUid)
         && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
@@ -514,8 +560,10 @@ service cloud.firestore {
         && data.referenceMonth is string && data.referenceMonth.size() <= 16
         && data.dueDate is string && data.dueDate.size() <= 32
         && (!('paidAt' in data) || (data.paidAt is string && data.paidAt.size() <= 32))
-        && data.paymentMethod in ['pix', 'dinheiro', 'cartao', 'transferencia', 'mercadopago']
+        && data.paymentMethod in ['pix', 'dinheiro', 'cartao', 'transferencia', 'infinitepay', 'mercadopago']
         && data.status in ['pending', 'paid', 'overdue', 'cancelled']
+        && (!('infinitePayTransactionNsu' in data) || (data.infinitePayTransactionNsu is string && data.infinitePayTransactionNsu.size() <= 128))
+        && (!('infinitePaySlug' in data) || (data.infinitePaySlug is string && data.infinitePaySlug.size() <= 128))
         && (!('mpPaymentId' in data) || (data.mpPaymentId is string && data.mpPaymentId.size() <= 128))
         && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
         && data.createdAt is timestamp
@@ -805,29 +853,28 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             isSuperAdmin() || (
-              isTenantOperational(tenantId)
-              && hasTenantModulePerm(tenantId, 'team')
+              canOperateTenantModule(tenantId, 'team')
               && existing().role != 'COMPANY_OWNER'
               && incoming().role in ['COMPANY_ADMIN', 'EMPLOYEE']
               && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'permissions', 'active', 'displayName', 'updatedAt'])
             )
           );
         allow delete: if isSuperAdmin()
-          || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'team') && existing().role != 'COMPANY_OWNER');
+          || (canOperateTenantModule(tenantId, 'team') && existing().role != 'COMPANY_OWNER');
       }
 
       // --- Tenant Operational & Financial Subcollections (STRICTLY ISOLATED, PLATFORM_ADMIN DENIED) ---
 
       match /clients/{clientId} {
-        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'clients'));
-        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'clients')));
+        allow get: if isSuperAdmin() || canOperateTenantModule(tenantId, 'clients');
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || canOperateTenantModule(tenantId, 'clients'));
         allow create: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(clientId)
           && isValidClient(incoming())
           && incoming().tenantId == tenantId
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'clients')));
+          && (isSuperAdmin() || canOperateTenantModule(tenantId, 'clients'));
         allow update: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(clientId)
           && isValidClient(incoming())
@@ -836,23 +883,22 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (isSuperAdmin() || (
-            isTenantOperational(tenantId)
-            && hasTenantModulePerm(tenantId, 'clients')
+            canOperateTenantModule(tenantId, 'clients')
             && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'document', 'phone', 'email', 'city', 'state', 'address', 'notes', 'active', 'updatedAt'])
           ));
-        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'clients'));
+        allow delete: if isSuperAdmin() || canOperateTenantModule(tenantId, 'clients');
       }
 
       match /vehicles/{vehicleId} {
-        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'vehicles'));
-        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'vehicles')));
+        allow get: if isSuperAdmin() || canOperateTenantModule(tenantId, 'vehicles');
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || canOperateTenantModule(tenantId, 'vehicles'));
         allow create: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(vehicleId)
           && isValidVehicle(incoming())
           && incoming().tenantId == tenantId
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'vehicles')));
+          && (isSuperAdmin() || canOperateTenantModule(tenantId, 'vehicles'));
         allow update: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(vehicleId)
           && isValidVehicle(incoming())
@@ -861,23 +907,22 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (isSuperAdmin() || (
-            isTenantOperational(tenantId)
-            && hasTenantModulePerm(tenantId, 'vehicles')
+            canOperateTenantModule(tenantId, 'vehicles')
             && incoming().diff(existing()).affectedKeys().hasOnly(['plate', 'model', 'brand', 'year', 'type', 'driverName', 'driverPhone', 'capacityKg', 'status', 'notes', 'updatedAt'])
           ));
-        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'vehicles'));
+        allow delete: if isSuperAdmin() || canOperateTenantModule(tenantId, 'vehicles');
       }
 
       match /freights/{freightId} {
-        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights'));
-        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights')));
+        allow get: if isSuperAdmin() || canOperateTenantModule(tenantId, 'freights');
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || canOperateTenantModule(tenantId, 'freights'));
         allow create: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(freightId)
           && isValidFreight(incoming())
           && incoming().tenantId == tenantId
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights')));
+          && (isSuperAdmin() || canOperateTenantModule(tenantId, 'freights'));
         allow update: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(freightId)
           && isValidFreight(incoming())
@@ -887,16 +932,15 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (isSuperAdmin() || (
             existing().status != 'cancelled'
-            && isTenantOperational(tenantId)
-            && hasTenantModulePerm(tenantId, 'freights')
+            && canOperateTenantModule(tenantId, 'freights')
             && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'clientId', 'clientName', 'vehicleId', 'vehiclePlate', 'driverName', 'origin', 'destination', 'distanceKm', 'cargoDescription', 'weightKg', 'freightValue', 'totalExpenses', 'netProfit', 'paymentMethod', 'paymentStatus', 'status', 'departureDate', 'deliveryDate', 'notes', 'updatedAt'])
           ));
-        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights'));
+        allow delete: if isSuperAdmin() || canOperateTenantModule(tenantId, 'freights');
       }
 
       match /freightExpenses/{expenseId} {
-        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights'));
-        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights')));
+        allow get: if isSuperAdmin() || canOperateTenantModule(tenantId, 'freights');
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || canOperateTenantModule(tenantId, 'freights'));
         allow create: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(expenseId)
           && isValidFreightExpense(incoming())
@@ -904,7 +948,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/tenants/$(tenantId)/freights/$(incoming().freightId))
-          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights')));
+          && (isSuperAdmin() || canOperateTenantModule(tenantId, 'freights'));
         allow update: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(expenseId)
           && isValidFreightExpense(incoming())
@@ -914,23 +958,22 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (isSuperAdmin() || (
-            isTenantOperational(tenantId)
-            && hasTenantModulePerm(tenantId, 'freights')
+            canOperateTenantModule(tenantId, 'freights')
             && incoming().diff(existing()).affectedKeys().hasOnly(['freightCode', 'category', 'description', 'amount', 'date', 'paymentMethod', 'notes', 'updatedAt'])
           ));
-        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'freights'));
+        allow delete: if isSuperAdmin() || canOperateTenantModule(tenantId, 'freights');
       }
 
       match /quotes/{quoteId} {
-        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes'));
-        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes')));
+        allow get: if isSuperAdmin() || canOperateTenantModule(tenantId, 'quotes');
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || canOperateTenantModule(tenantId, 'quotes'));
         allow create: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(quoteId)
           && isValidQuote(incoming())
           && incoming().tenantId == tenantId
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes')));
+          && (isSuperAdmin() || canOperateTenantModule(tenantId, 'quotes'));
         allow update: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(quoteId)
           && isValidQuote(incoming())
@@ -939,51 +982,56 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (isSuperAdmin() || (
-            isTenantOperational(tenantId)
-            && hasTenantModulePerm(tenantId, 'quotes')
+            canOperateTenantModule(tenantId, 'quotes')
             && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'clientId', 'clientName', 'clientPhone', 'origin', 'destination', 'distanceKm', 'cargoDescription', 'weightKg', 'estimatedCost', 'freightPrice', 'paymentMethod', 'validUntil', 'status', 'notes', 'updatedAt'])
           ));
-        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes'));
+        allow delete: if isSuperAdmin() || canOperateTenantModule(tenantId, 'quotes');
       }
 
-      match /movingQuotes/{movingQuoteId} {
-        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes'));
-        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes')));
+      match /movingBudgets/{budgetId} {
+        allow get: if isSuperAdmin() || canOperateTenantModule(tenantId, 'quotes');
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || canOperateTenantModule(tenantId, 'quotes'));
         allow create: if isVerifiedUser()
-          && isValidId(tenantId) && isValidId(movingQuoteId)
-          && isValidMovingQuote(incoming())
+          && isValidId(tenantId) && isValidId(budgetId)
+          && isValidMovingBudget(incoming())
           && incoming().tenantId == tenantId
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes')));
+          && (isSuperAdmin() || canOperateTenantModule(tenantId, 'quotes'));
         allow update: if isVerifiedUser()
-          && isValidId(tenantId) && isValidId(movingQuoteId)
-          && isValidMovingQuote(incoming())
+          && isValidId(tenantId) && isValidId(budgetId)
+          && isValidMovingBudget(incoming())
           && incoming().tenantId == existing().tenantId
           && incoming().ownerUid == existing().ownerUid
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (isSuperAdmin() || (
-            isTenantOperational(tenantId)
-            && hasTenantModulePerm(tenantId, 'quotes')
-            && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'clientName', 'clientPhone', 'clientCpf', 'movingDate', 'originAddress', 'destinationAddress', 'details', 'pricing', 'status', 'convertedFreightId', 'convertedFreightCode', 'convertedClientId', 'updatedAt'])
+            canOperateTenantModule(tenantId, 'quotes')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'code', 'clientId', 'clientName', 'clientPhone', 'clientDocument',
+              'movingDate', 'validUntil', 'paymentMethod', 'status',
+              'originCep', 'originAddress', 'originCity', 'originState', 'originPropertyType', 'originFloor', 'originHasElevator',
+              'destinationCep', 'destinationAddress', 'destinationCity', 'destinationState', 'destinationPropertyType', 'destinationFloor', 'destinationHasElevator',
+              'roomsCount', 'boxesCount', 'helpersCount', 'needsDisassembly', 'needsAssembly', 'needsPacking',
+              'inventorySummary', 'notes',
+              'transportValue', 'helpersValue', 'packingValue', 'assemblyValue', 'stairsValue', 'tollsValue', 'otherCostsValue', 'discountValue', 'totalValue',
+              'convertedFreightId', 'convertedFreightCode',
+              'updatedAt'
+            ])
           ));
-        allow delete: if isVerifiedUser()
-          && isValidId(tenantId) && isValidId(movingQuoteId)
-          && existing().tenantId == tenantId
-          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'quotes')));
+        allow delete: if isSuperAdmin() || canOperateTenantModule(tenantId, 'quotes');
       }
 
       match /revenues/{revenueId} {
-        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
-        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+        allow get: if isSuperAdmin() || canOperateTenantModule(tenantId, 'financial');
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || canOperateTenantModule(tenantId, 'financial'));
         allow create: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(revenueId)
           && isValidRevenue(incoming())
           && incoming().tenantId == tenantId
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+          && (isSuperAdmin() || canOperateTenantModule(tenantId, 'financial'));
         allow update: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(revenueId)
           && isValidRevenue(incoming())
@@ -992,23 +1040,22 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (isSuperAdmin() || (
-            isTenantOperational(tenantId)
-            && hasTenantModulePerm(tenantId, 'financial')
+            canOperateTenantModule(tenantId, 'financial')
             && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'clientId', 'clientName', 'freightId', 'amount', 'date', 'paymentMethod', 'category', 'notes', 'updatedAt'])
           ));
-        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
+        allow delete: if isSuperAdmin() || canOperateTenantModule(tenantId, 'financial');
       }
 
       match /generalExpenses/{expenseId} {
-        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
-        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+        allow get: if isSuperAdmin() || canOperateTenantModule(tenantId, 'financial');
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || canOperateTenantModule(tenantId, 'financial'));
         allow create: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(expenseId)
           && isValidGeneralExpense(incoming())
           && incoming().tenantId == tenantId
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+          && (isSuperAdmin() || canOperateTenantModule(tenantId, 'financial'));
         allow update: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(expenseId)
           && isValidGeneralExpense(incoming())
@@ -1017,23 +1064,22 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (isSuperAdmin() || (
-            isTenantOperational(tenantId)
-            && hasTenantModulePerm(tenantId, 'financial')
+            canOperateTenantModule(tenantId, 'financial')
             && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'category', 'amount', 'date', 'paymentMethod', 'status', 'notes', 'updatedAt'])
           ));
-        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
+        allow delete: if isSuperAdmin() || canOperateTenantModule(tenantId, 'financial');
       }
 
       match /receivables/{receivableId} {
-        allow get: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
-        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+        allow get: if isSuperAdmin() || canOperateTenantModule(tenantId, 'financial');
+        allow list: if isVerifiedUser() && existing().tenantId == tenantId && (isSuperAdminEmail() || canOperateTenantModule(tenantId, 'financial'));
         allow create: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(receivableId)
           && isValidReceivable(incoming())
           && incoming().tenantId == tenantId
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial')));
+          && (isSuperAdmin() || canOperateTenantModule(tenantId, 'financial'));
         allow update: if isVerifiedUser()
           && isValidId(tenantId) && isValidId(receivableId)
           && isValidReceivable(incoming())
@@ -1042,11 +1088,10 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (isSuperAdmin() || (
-            isTenantOperational(tenantId)
-            && hasTenantModulePerm(tenantId, 'financial')
+            canOperateTenantModule(tenantId, 'financial')
             && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'clientId', 'clientName', 'freightId', 'freightCode', 'amount', 'dueDate', 'paidDate', 'paymentMethod', 'status', 'notes', 'updatedAt'])
           ));
-        allow delete: if isSuperAdmin() || (isTenantOperational(tenantId) && hasTenantModulePerm(tenantId, 'financial'));
+        allow delete: if isSuperAdmin() || canOperateTenantModule(tenantId, 'financial');
       }
     }
 

@@ -15,15 +15,72 @@ import {
   formatCnpjMask,
   formatCpfMask,
   isValidCnpj,
-  isValidCpf,
   normalizeCnpjDigits,
   normalizeCpfDigits,
   type CnpjLookupResult,
-  type CpfLookupResult,
 } from './src/lib/brDocuments';
+import {
+  isSafeHttpsEndpoint,
+  lookupAuthorizedCpf,
+  maskCpfForLogs,
+  normalizeBrazilianDate,
+  parseCpfProviderResponse,
+  resolveCpfApiConfig,
+} from './server/cpfApiClient';
+import { CryptoService, maskBaseUrl } from './server/cryptoService';
+import {
+  ALLOWED_INTERNAL_CPF_FIELDS,
+  CpfInvalidoError,
+  CpfProvedorIndisponivelError,
+  CpfProviderService,
+  CpfRespostaInvalidaError,
+  EncryptedFileCpfProviderStore,
+  InMemoryCpfProviderStore,
+  buildRequestBody,
+  getByPath,
+  toPublicProviderDto,
+} from './server/cpfProviderEngine';
+
+export {
+  ALLOWED_INTERNAL_CPF_FIELDS,
+  CpfInvalidoError,
+  CpfProvedorIndisponivelError,
+  CpfProviderService,
+  CpfRespostaInvalidaError,
+  CryptoService,
+  EncryptedFileCpfProviderStore,
+  InMemoryCpfProviderStore,
+  buildRequestBody,
+  getByPath,
+  isSafeHttpsEndpoint,
+  lookupAuthorizedCpf,
+  maskBaseUrl,
+  maskCpfForLogs,
+  normalizeBrazilianDate,
+  parseCpfProviderResponse,
+  resolveCpfApiConfig,
+  toPublicProviderDto,
+};
 
 export const SUPERADMIN_EMAIL =
   (process.env.SUPERADMIN_EMAIL || 'gracindomoreira157@gmail.com').trim().toLowerCase();
+
+export const SUPERADMIN_EMAILS: string[] = Array.from(
+  new Set(
+    [
+      SUPERADMIN_EMAIL,
+      'vivendodemotos@gmail.com',
+      ...(process.env.SUPERADMIN_EMAILS || '').split(','),
+    ]
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean)
+  )
+);
+
+export function isServerSuperAdminEmail(email?: string | null): boolean {
+  const normalized = (email || '').trim().toLowerCase();
+  return Boolean(normalized) && SUPERADMIN_EMAILS.includes(normalized);
+}
 
 function resolveServerPort(): number {
   const portFlagIdx = process.argv.indexOf('--port');
@@ -86,7 +143,7 @@ interface WebhookLogEntry {
   resourceId: string;
   tenantId: string;
   planId: string;
-  mpStatus: string;
+  paymentStatus: string;
   signatureValid: boolean;
   firestoreSynced: boolean;
   note: string;
@@ -131,7 +188,7 @@ async function verifyFirebaseUser(req: AuthenticatedRequest, res: Response, next
 
 function requireSuperAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   const email = (req.user?.email || '').trim().toLowerCase();
-  if (!req.user || email !== SUPERADMIN_EMAIL || !req.user.email_verified) {
+  if (!req.user || !isServerSuperAdminEmail(email) || !req.user.email_verified) {
     res.status(403).json({ error: 'Acesso restrito ao superadministrador.' });
     return;
   }
@@ -152,50 +209,76 @@ export function computeServerTrialDates(nowMs: number = Date.now()) {
   };
 }
 
-export function verifyMercadoPagoSignature(
-  req: { header: (name: string) => string | undefined },
-  dataId: string,
-  secretOverride?: string
-): boolean {
-  const secret = secretOverride ?? process.env.MERCADOPAGO_WEBHOOK_SECRET;
-  if (!secret || !dataId) return false;
+export const INFINITEPAY_API_BASE_URL = 'https://api.checkout.infinitepay.io';
 
-  const xSignature = req.header('x-signature') || '';
-  const xRequestId = req.header('x-request-id') || '';
-  if (!xSignature || !xRequestId) return false;
-
-  let ts = '';
-  let v1 = '';
-  for (const part of xSignature.split(',')) {
-    const [k, v] = part.split('=').map((s) => s.trim());
-    if (k === 'ts') ts = v || '';
-    if (k === 'v1') v1 = v || '';
-  }
-  if (!ts || !v1) return false;
-
-  const manifest = `id:${dataId};request-id:${xRequestId};ts:${ts};`;
-  const computed = crypto.createHmac('sha256', secret).update(manifest).digest('hex');
-
-  const computedBuf = Buffer.from(computed, 'hex');
-  const v1Buf = Buffer.from(v1, 'hex');
-  if (computedBuf.length !== v1Buf.length || computedBuf.length === 0) {
-    return false;
-  }
-  return crypto.timingSafeEqual(computedBuf, v1Buf);
+export function buildInfinitePayOrderNsu(
+  tenantId: string,
+  planId: 'basico' | 'profissional',
+  nowMs: number = Date.now()
+): string {
+  return `${tenantId}__${planId}__${Math.floor(nowMs)}`;
 }
 
-export function mapMpStatusToTenantStatus(mpStatus: string): 'active' | 'past_due' | 'cancelled' | 'trial' {
-  switch (mpStatus) {
-    case 'authorized':
+export function parseInfinitePayOrderNsu(
+  orderNsu: unknown
+): { tenantId: string; planId: 'basico' | 'profissional' } | null {
+  if (typeof orderNsu !== 'string' || orderNsu.length > 160) return null;
+  const parts = orderNsu.trim().split('__');
+  if (parts.length < 2) return null;
+  const [tenantId, planId] = parts;
+  if (!isValidId(tenantId)) return null;
+  if (planId !== 'basico' && planId !== 'profissional') return null;
+  return { tenantId, planId };
+}
+
+export function verifyInfinitePayWebhookToken(
+  req: {
+    header: (name: string) => string | undefined;
+    query?: Record<string, unknown>;
+  },
+  tokenOverride?: string
+): boolean {
+  const expected = (tokenOverride ?? process.env.INFINITEPAY_WEBHOOK_TOKEN ?? '').trim();
+  if (!expected) return false;
+
+  const headerToken = (req.header('x-webhook-token') || '').trim();
+  const queryRaw = req.query?.token;
+  const queryToken = typeof queryRaw === 'string' ? queryRaw.trim() : '';
+  const candidate = headerToken || queryToken;
+  if (!candidate) return false;
+
+  const expectedBuf = Buffer.from(expected, 'utf-8');
+  const candidateBuf = Buffer.from(candidate, 'utf-8');
+  if (expectedBuf.length !== candidateBuf.length || expectedBuf.length === 0) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, candidateBuf);
+}
+
+export function mapInfinitePayStatusToTenantStatus(
+  paymentStatus: string,
+  paid?: boolean
+): 'active' | 'past_due' | 'cancelled' | 'trial' {
+  if (paid === true) return 'active';
+  switch ((paymentStatus || '').trim().toLowerCase()) {
+    case 'paid':
+    case 'settled':
     case 'approved':
+    case 'authorized':
+    case 'completed':
       return 'active';
-    case 'paused':
+    case 'created':
     case 'pending':
+    case 'processing':
     case 'in_process':
+    case 'waiting_payment':
       return 'past_due';
+    case 'canceled':
     case 'cancelled':
-    case 'rejected':
     case 'refunded':
+    case 'payment_failed':
+    case 'failed':
+    case 'rejected':
     case 'charged_back':
       return 'cancelled';
     default:
@@ -203,23 +286,117 @@ export function mapMpStatusToTenantStatus(mpStatus: string): 'active' | 'past_du
   }
 }
 
+export interface InfinitePayPaymentCheckResult {
+  ok: boolean;
+  httpStatus: number;
+  paid: boolean;
+  paymentStatus: string;
+  amount?: number;
+  paidAmount?: number;
+  installments?: number;
+  captureMethod?: string;
+  error?: string;
+}
+
+export async function verifyInfinitePayPaymentServerSide(
+  params: {
+    apiKey: string;
+    orderNsu: string;
+    handle?: string;
+    transactionNsu?: string;
+    slug?: string;
+  },
+  fetchImpl: typeof fetch = fetch
+): Promise<InfinitePayPaymentCheckResult> {
+  const payload: Record<string, unknown> = {
+    order_nsu: params.orderNsu,
+  };
+  const cleanHandle = (params.handle || '').trim().replace(/^\$/, '');
+  if (cleanHandle) payload.handle = cleanHandle;
+  if (params.transactionNsu && params.transactionNsu.trim()) {
+    payload.transaction_nsu = params.transactionNsu.trim();
+  }
+  if (params.slug && params.slug.trim()) {
+    payload.slug = params.slug.trim();
+  }
+
+  try {
+    const ipRes = await fetchImpl(`${INFINITEPAY_API_BASE_URL}/payment_check`, {
+      method: 'POST',
+      headers: {
+        'X-Api-Key': params.apiKey,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    const ipData = (await ipRes.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!ipRes.ok) {
+      return {
+        ok: false,
+        httpStatus: ipRes.status,
+        paid: false,
+        paymentStatus: `api_error_${ipRes.status}`,
+        error:
+          typeof ipData.message === 'string'
+            ? ipData.message
+            : typeof ipData.error === 'string'
+            ? ipData.error
+            : 'Cobrança não encontrada ou recusada na InfinitePay.',
+      };
+    }
+
+    const paid = ipData.paid === true;
+    const rawStatus =
+      typeof ipData.status === 'string' && ipData.status.trim()
+        ? ipData.status.trim().toLowerCase()
+        : paid
+        ? 'paid'
+        : 'pending';
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      paid,
+      paymentStatus: paid ? 'paid' : rawStatus,
+      amount: typeof ipData.amount === 'number' ? ipData.amount : undefined,
+      paidAmount: typeof ipData.paid_amount === 'number' ? ipData.paid_amount : undefined,
+      installments: typeof ipData.installments === 'number' ? ipData.installments : undefined,
+      captureMethod: typeof ipData.capture_method === 'string' ? ipData.capture_method : undefined,
+    };
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 502,
+      paid: false,
+      paymentStatus: 'network_error',
+      error: 'Falha de comunicação com a API da InfinitePay.',
+    };
+  }
+}
+
 async function trySyncTenantInFirestore(
   tenantId: string,
   planId: string,
-  mpPreapprovalId: string,
-  mpStatus: string
+  orderNsu: string,
+  slug: string,
+  paymentStatus: string,
+  paid: boolean
 ): Promise<{ synced: boolean; reason?: string }> {
   if (!adminDb || !isValidId(tenantId)) {
     return { synced: false, reason: 'Admin Firestore indisponível' };
   }
-  const mappedStatus = mapMpStatusToTenantStatus(mpStatus);
+  const mappedStatus = mapInfinitePayStatusToTenantStatus(paymentStatus, paid);
   const now = new Date();
   const nextMonth = new Date(now.getTime() + 31 * 24 * 60 * 60 * 1000);
   const nextMonthIso = nextMonth.toISOString().slice(0, 10);
 
   const updatePayload: Record<string, unknown> = {
-    mpPreapprovalId,
-    mpStatus,
+    infinitePayOrderNsu: orderNsu.slice(0, 160),
+    infinitePaySlug: slug.slice(0, 160),
+    infinitePayStatus: paymentStatus.slice(0, 64),
     updatedAt: Timestamp.now(),
   };
 
@@ -233,7 +410,7 @@ async function trySyncTenantInFirestore(
     }
   } else if (mappedStatus === 'past_due' || mappedStatus === 'cancelled') {
     updatePayload.status = mappedStatus;
-    updatePayload.blockedReason = `Assinatura Mercado Pago com status: ${mpStatus}`;
+    updatePayload.blockedReason = `Pagamento InfinitePay com status: ${paymentStatus}`;
   }
 
   try {
@@ -263,6 +440,11 @@ interface BrasilApiCepResponse {
   state?: string;
 }
 
+const EXTERNAL_LOOKUP_HEADERS = {
+  Accept: 'application/json',
+  'User-Agent': 'LimaTransportesGestao/1.0 (+https://brasilapi.com.br)',
+};
+
 export async function lookupCepAddress(
   rawCep: string,
   fetchImpl: typeof fetch = fetch
@@ -277,7 +459,7 @@ export async function lookupCepAddress(
   // Primary: ViaCEP
   try {
     const res = await fetchImpl(`https://viacep.com.br/ws/${digits}/json/`, {
-      headers: { Accept: 'application/json' },
+      headers: EXTERNAL_LOOKUP_HEADERS,
       signal: AbortSignal.timeout(5000),
     });
     if (res.ok) {
@@ -311,7 +493,7 @@ export async function lookupCepAddress(
   // Fallback: BrasilAPI
   try {
     const res = await fetchImpl(`https://brasilapi.com.br/api/cep/v1/${digits}`, {
-      headers: { Accept: 'application/json' },
+      headers: EXTERNAL_LOOKUP_HEADERS,
       signal: AbortSignal.timeout(5000),
     });
     if (res.ok) {
@@ -345,11 +527,26 @@ export async function lookupCepAddress(
   };
 }
 
+interface BrasilApiCnpjSecondaryCnae {
+  codigo?: number | string;
+  descricao?: string;
+}
+
+interface BrasilApiCnpjPartner {
+  nome_socio?: string;
+  qualificacao_socio?: string;
+}
+
 interface BrasilApiCnpjResponse {
   cnpj?: string;
   razao_social?: string;
   nome_fantasia?: string;
   descricao_situacao_cadastral?: string;
+  data_inicio_atividade?: string;
+  natureza_juridica?: string;
+  porte?: string;
+  capital_social?: number | string;
+  descricao_identificador_matriz_filial?: string;
   ddd_telefone_1?: string;
   ddd_telefone_2?: string;
   email?: string | null;
@@ -363,6 +560,8 @@ interface BrasilApiCnpjResponse {
   uf?: string;
   cnae_fiscal?: number | string;
   cnae_fiscal_descricao?: string;
+  cnaes_secundarios?: BrasilApiCnpjSecondaryCnae[];
+  qsa?: BrasilApiCnpjPartner[];
 }
 
 function formatBrPhoneFromDdd(raw?: string | null): string {
@@ -380,27 +579,41 @@ export async function lookupCnpjData(
   rawCnpj: string,
   fetchImpl: typeof fetch = fetch
 ): Promise<{ status: number; data?: CnpjLookupResult; error?: string }> {
-  const digits = normalizeCnpjDigits(rawCnpj);
-  if (!isValidCnpj(digits)) {
+  const normalized = normalizeCnpjDigits(rawCnpj);
+  if (!isValidCnpj(normalized)) {
     return {
       status: 400,
-      error: 'CNPJ inválido. Verifique os 14 dígitos e os dígitos verificadores.',
+      error: 'CNPJ inválido. Verifique os 14 caracteres e os dígitos verificadores.',
     };
   }
 
   try {
-    const res = await fetchImpl(`https://brasilapi.com.br/api/cnpj/v1/${digits}`, {
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(8000),
-    });
+    const res = await fetchImpl(
+      `https://brasilapi.com.br/api/cnpj/v1/${encodeURIComponent(normalized)}`,
+      {
+        headers: EXTERNAL_LOOKUP_HEADERS,
+        signal: AbortSignal.timeout(8000),
+      }
+    );
 
-    if (res.status === 404 || res.status === 400) {
+    if (res.status === 400) {
+      return { status: 400, error: 'CNPJ inválido ou mal formatado na consulta à BrasilAPI.' };
+    }
+    if (res.status === 404) {
       return { status: 404, error: 'CNPJ não encontrado na base da Receita Federal.' };
     }
     if (res.status === 429) {
       return {
         status: 429,
-        error: 'Limite temporário de consultas na BrasilAPI atingido. Aguarde alguns segundos e tente novamente.',
+        error:
+          'Limite temporário de consultas na BrasilAPI atingido. Aguarde alguns segundos e tente novamente.',
+      };
+    }
+    if (res.status === 503) {
+      return {
+        status: 503,
+        error:
+          'A BrasilAPI (Minha Receita) excedeu o tempo limite de resposta (503). Tente novamente em instantes ou preencha manualmente.',
       };
     }
     if (!res.ok) {
@@ -427,13 +640,40 @@ export async function lookupCnpjData(
     const cnaeDesc = (json.cnae_fiscal_descricao || '').trim();
     const primaryCnae = cnaeCode && cnaeDesc ? `${cnaeCode} - ${cnaeDesc}` : cnaeDesc || cnaeCode;
 
+    const secondaryCnaes = Array.isArray(json.cnaes_secundarios)
+      ? json.cnaes_secundarios
+          .map((item) => {
+            const code = item.codigo ? String(item.codigo).trim() : '';
+            const desc = (item.descricao || '').trim();
+            return code && desc ? `${code} - ${desc}` : desc || code;
+          })
+          .filter(Boolean)
+          .slice(0, 6)
+      : [];
+
+    const partners = Array.isArray(json.qsa)
+      ? json.qsa
+          .map((p) => ({
+            name: (p.nome_socio || '').trim(),
+            role: (p.qualificacao_socio || '').trim(),
+          }))
+          .filter((p) => p.name.length > 0)
+          .slice(0, 8)
+      : [];
+
     const rawPhone = (json.ddd_telefone_1 || json.ddd_telefone_2 || '').trim();
     const cepDigits = normalizeCepDigits(json.cep || '');
+    const numericCapital =
+      typeof json.capital_social === 'number'
+        ? json.capital_social
+        : typeof json.capital_social === 'string' && json.capital_social.trim()
+        ? Number(json.capital_social)
+        : undefined;
 
     return {
       status: 200,
       data: {
-        cnpj: formatCnpjMask(json.cnpj || digits),
+        cnpj: formatCnpjMask(json.cnpj || normalized),
         legalName,
         tradeName: (json.nome_fantasia || '').trim(),
         registrationStatus: (json.descricao_situacao_cadastral || '').trim(),
@@ -447,6 +687,16 @@ export async function lookupCnpjData(
         city: (json.municipio || '').trim(),
         state: (json.uf || '').trim().toUpperCase().slice(0, 2),
         primaryCnae,
+        openingDate: (json.data_inicio_atividade || '').trim(),
+        legalNature: (json.natureza_juridica || '').trim(),
+        companySize: (json.porte || '').trim(),
+        shareCapital:
+          typeof numericCapital === 'number' && Number.isFinite(numericCapital)
+            ? numericCapital
+            : undefined,
+        branchType: (json.descricao_identificador_matriz_filial || '').trim(),
+        secondaryCnaes,
+        partners,
         provider: 'brasilapi',
       },
     };
@@ -454,164 +704,6 @@ export async function lookupCnpjData(
     return {
       status: 502,
       error: 'Serviço da BrasilAPI temporariamente indisponível. Você pode preencher manualmente.',
-    };
-  }
-}
-
-export function isSafeHttpsEndpoint(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    if (
-      !host ||
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host === '0.0.0.0' ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      host.startsWith('169.254.')
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export async function lookupAuthorizedCpf(
-  params: {
-    cpf: string;
-    birthDate?: string;
-    lgpdConsent: boolean;
-    requestedByUid?: string;
-  },
-  fetchImpl: typeof fetch = fetch,
-  envConfig?: {
-    cloudFunctionUrl?: string;
-    cloudFunctionSecret?: string;
-    apiUrl?: string;
-    apiToken?: string;
-  }
-): Promise<{ status: number; data?: CpfLookupResult; error?: string }> {
-  const digits = normalizeCpfDigits(params.cpf);
-  if (!isValidCpf(digits)) {
-    return {
-      status: 400,
-      error: 'CPF inválido. Os dígitos verificadores não conferem.',
-    };
-  }
-  if (!params.lgpdConsent) {
-    return {
-      status: 400,
-      error: 'Autorização do titular (LGPD) obrigatória para validar ou consultar CPF.',
-    };
-  }
-
-  const formattedCpf = formatCpfMask(digits);
-  const cloudFnUrl = (envConfig?.cloudFunctionUrl ?? process.env.CPF_CLOUD_FUNCTION_URL ?? '').trim();
-  const cloudFnSecret = (envConfig?.cloudFunctionSecret ?? process.env.CPF_CLOUD_FUNCTION_SECRET ?? '').trim();
-  const apiUrl = (envConfig?.apiUrl ?? process.env.CPF_API_URL ?? '').trim();
-  const apiToken = (envConfig?.apiToken ?? process.env.CPF_API_TOKEN ?? '').trim();
-
-  const targetUrl = cloudFnUrl || apiUrl;
-  const targetToken = cloudFnUrl ? cloudFnSecret : apiToken;
-
-  if (!targetUrl) {
-    return {
-      status: 200,
-      data: {
-        valid: true,
-        configured: false,
-        authorizedConsultationAvailable: false,
-        cpf: formattedCpf,
-        message:
-          'CPF matematicamente válido (dígitos verificadores conferem). Nenhuma API oficial de consulta cadastral está configurada no servidor; preencha o nome manualmente.',
-      },
-    };
-  }
-
-  if (!isSafeHttpsEndpoint(targetUrl)) {
-    return {
-      status: 500,
-      error: 'Endpoint de consulta de CPF configurado de forma inválida (HTTPS externo obrigatório).',
-    };
-  }
-
-  try {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    };
-    if (targetToken) {
-      headers.Authorization = `Bearer ${targetToken}`;
-    }
-
-    const res = await fetchImpl(targetUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        cpf: digits,
-        birthDate: (params.birthDate || '').trim() || undefined,
-        lgpdConsent: true,
-        requestedByUid: params.requestedByUid || undefined,
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
-
-    if (res.status === 404) {
-      return {
-        status: 404,
-        error: 'CPF não localizado na base cadastral autorizada.',
-      };
-    }
-    if (res.status === 429) {
-      return {
-        status: 429,
-        error: 'Limite de consultas cadastrais atingido. Tente novamente em instantes.',
-      };
-    }
-    if (!res.ok) {
-      return {
-        status: 502,
-        error: 'Serviço autorizado de consulta de CPF indisponível no momento.',
-      };
-    }
-
-    const json = (await res.json()) as {
-      name?: string;
-      nome?: string;
-      birthDate?: string;
-      dataNascimento?: string;
-      data_nascimento?: string;
-    };
-
-    const resolvedName = (json.name || json.nome || '').trim();
-    const resolvedBirthDate = (json.birthDate || json.dataNascimento || json.data_nascimento || '').trim();
-
-    return {
-      status: 200,
-      data: {
-        valid: true,
-        configured: true,
-        authorizedConsultationAvailable: true,
-        cpf: formattedCpf,
-        name: resolvedName || undefined,
-        birthDate: resolvedBirthDate || undefined,
-        message: resolvedName
-          ? 'CPF validado e dados cadastrais obtidos mediante consulta autorizada (LGPD).'
-          : 'CPF validado na integração autorizada.',
-      },
-    };
-  } catch {
-    return {
-      status: 502,
-      error: 'Não foi possível conectar ao serviço autorizado de consulta de CPF.',
     };
   }
 }
@@ -640,19 +732,37 @@ function createSlidingWindowRateLimiter(maxRequests: number, windowMs: number) {
   };
 }
 
-export function createApiApp(): Express {
+export interface CreateApiAppOptions {
+  cpfProviderService?: CpfProviderService;
+  authMiddleware?: (req: AuthenticatedRequest, res: Response, next: NextFunction) => void | Promise<void>;
+  superAdminMiddleware?: (req: AuthenticatedRequest, res: Response, next: NextFunction) => void;
+  fetchImpl?: typeof fetch;
+}
+
+export function createApiApp(options?: CreateApiAppOptions): Express {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '1mb' }));
   const lookupRateLimit = createSlidingWindowRateLimiter(45, 60_000);
+  const authGuard = options?.authMiddleware ?? verifyFirebaseUser;
+  const superAdminGuard = options?.superAdminMiddleware ?? requireSuperAdmin;
+  const httpFetch = options?.fetchImpl ?? fetch;
+  const cpfProviderService =
+    options?.cpfProviderService ??
+    new CpfProviderService(new EncryptedFileCpfProviderStore(), new CryptoService());
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
+    const hasDbProvider = await cpfProviderService.hasActiveProvider();
     res.json({
       ok: true,
-      mercadopagoConfigured: Boolean(process.env.MERCADOPAGO_ACCESS_TOKEN),
-      webhookSecretConfigured: Boolean(process.env.MERCADOPAGO_WEBHOOK_SECRET),
+      infinitePayConfigured: Boolean((process.env.INFINITEPAY_API_KEY || '').trim()),
+      infinitePayHandleConfigured: Boolean((process.env.INFINITEPAY_HANDLE || '').trim()),
+      webhookTokenConfigured: Boolean((process.env.INFINITEPAY_WEBHOOK_TOKEN || '').trim()),
       cpfConsultationConfigured: Boolean(
-        process.env.CPF_CLOUD_FUNCTION_URL || process.env.CPF_API_URL
+        hasDbProvider ||
+          process.env.CPF_CLOUD_FUNCTION_URL ||
+          process.env.CPF_API_BASE_URL ||
+          process.env.CPF_API_URL
       ),
       superadminConfigured: Boolean(SUPERADMIN_EMAIL),
     });
@@ -668,28 +778,90 @@ export function createApiApp(): Express {
     res.status(result.status).json({ error: result.error || 'CEP não encontrado.' });
   });
 
-  // CNPJ lookup API (BrasilAPI)
+  // CNPJ lookup API (BrasilAPI v1 — Minha Receita)
   app.get('/api/cnpj/:cnpj', lookupRateLimit, async (req, res) => {
     const result = await lookupCnpjData(req.params.cnpj || '');
     if (result.status === 200 && result.data) {
+      res.setHeader('Cache-Control', 'private, max-age=300');
       res.json(result.data);
       return;
     }
+    res.setHeader('Cache-Control', 'no-store');
     res.status(result.status).json({ error: result.error || 'CNPJ não encontrado.' });
   });
 
-  // CPF check-digit validation + optional backend/Cloud Function authorized lookup (LGPD)
-  app.post('/api/cpf/lookup', lookupRateLimit, verifyFirebaseUser, async (req: AuthenticatedRequest, res) => {
+  // CPF check-digit validation + configurable admin provider engine (or env fallback), LGPD compliant
+  app.post('/api/cpf/lookup', lookupRateLimit, authGuard, async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const body = req.body as {
       cpf?: unknown;
       birthDate?: unknown;
       lgpdConsent?: unknown;
+      finalidade?: unknown;
     };
 
+    const rawCpf = typeof body.cpf === 'string' ? body.cpf : '';
+    const lgpdConsent = body.lgpdConsent === true;
+    const finalidade =
+      typeof body.finalidade === 'string' && body.finalidade.trim()
+        ? body.finalidade.trim().slice(0, 120)
+        : 'cadastro_cliente';
+
+    if (!lgpdConsent) {
+      res.status(400).json({
+        error: 'Autorização do titular (LGPD) obrigatória para validar ou consultar CPF.',
+      });
+      return;
+    }
+
+    // Prefer active configurable provider from Admin Panel
+    if (await cpfProviderService.hasActiveProvider()) {
+      try {
+        const consultation = await cpfProviderService.consultar(rawCpf, finalidade);
+        if (!consultation.found || consultation.status === 404) {
+          res.status(404).json({ error: 'CPF não localizado na base do provedor ativo.' });
+          return;
+        }
+        const digits = normalizeCpfDigits(rawCpf);
+        const d = consultation.dados;
+        res.status(200).json({
+          valid: true,
+          configured: true,
+          authorizedConsultationAvailable: true,
+          cpf: formatCpfMask(digits),
+          name: d.nome,
+          birthDate: d.dataNascimento,
+          phone: d.telefone,
+          email: d.email,
+          cep: d.cep,
+          street: d.logradouro,
+          number: d.numero,
+          neighborhood: d.bairro,
+          city: d.cidade,
+          state: d.uf,
+          message: d.nome
+            ? `CPF validado e dados permitidos preenchidos via provedor ativo (${consultation.providerNome}).`
+            : `CPF validado via provedor ativo (${consultation.providerNome}).`,
+        });
+        return;
+      } catch (err) {
+        if (err instanceof CpfInvalidoError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        if (err instanceof CpfProvedorIndisponivelError || err instanceof CpfRespostaInvalidaError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        res.status(502).json({ error: 'Falha ao consultar o provedor de CPF ativo.' });
+        return;
+      }
+    }
+
     const result = await lookupAuthorizedCpf({
-      cpf: typeof body.cpf === 'string' ? body.cpf : '',
+      cpf: rawCpf,
       birthDate: typeof body.birthDate === 'string' ? body.birthDate : undefined,
-      lgpdConsent: body.lgpdConsent === true,
+      lgpdConsent,
       requestedByUid: req.user?.uid,
     });
 
@@ -700,13 +872,13 @@ export function createApiApp(): Express {
     res.status(result.status).json({ error: result.error || 'Erro ao validar CPF.' });
   });
 
-  // Authoritative server-side check of whether the authenticated user matches SUPERADMIN_EMAIL
+  // Authoritative server-side check of whether the authenticated user matches configured SUPERADMIN_EMAILS
   app.post('/api/auth/session-context', verifyFirebaseUser, (req: AuthenticatedRequest, res) => {
     const email = (req.user?.email || '').trim().toLowerCase();
     res.json({
       uid: req.user?.uid,
       email,
-      isConfiguredSuperAdmin: email === SUPERADMIN_EMAIL,
+      isConfiguredSuperAdmin: isServerSuperAdminEmail(email),
       serverTimeMs: Date.now(),
     });
   });
@@ -742,7 +914,7 @@ export function createApiApp(): Express {
     const planId = body.planId === 'profissional' ? 'profissional' : 'basico';
     const uid = req.user!.uid;
     const email = (req.user?.email || '').trim().toLowerCase();
-    if (email === SUPERADMIN_EMAIL) {
+    if (isServerSuperAdminEmail(email)) {
       res.status(403).json({ error: 'Conta SUPER_ADMIN não deve ser registrada como assinante.' });
       return;
     }
@@ -800,8 +972,9 @@ export function createApiApp(): Express {
           currentPeriodEnd: trialEndsAtISO,
           accessExpiresAt: endTs,
           blockedReason: '',
-          mpPreapprovalId: '',
-          mpStatus: '',
+          infinitePayOrderNsu: '',
+          infinitePaySlug: '',
+          infinitePayStatus: '',
           createdAt: nowTs,
           updatedAt: nowTs,
         });
@@ -870,12 +1043,13 @@ export function createApiApp(): Express {
     });
   });
 
-  app.post('/api/mercadopago/create-subscription', verifyFirebaseUser, async (req: AuthenticatedRequest, res) => {
-    const accessToken = process.env.MERCADOPAGO_ACCESS_TOKEN;
-    if (!accessToken) {
+  // --- InfinitePay Integrated Checkout (Server-side X-Api-Key + Authoritative /payment_check) ---
+  app.post('/api/infinitepay/create-checkout', authGuard, async (req: AuthenticatedRequest, res) => {
+    const apiKey = (process.env.INFINITEPAY_API_KEY || '').trim();
+    if (!apiKey) {
       res.status(503).json({
         configured: false,
-        error: 'Credenciais do Mercado Pago não configuradas no servidor (MERCADOPAGO_ACCESS_TOKEN).',
+        error: 'Chave da InfinitePay não configurada no servidor (INFINITEPAY_API_KEY).',
       });
       return;
     }
@@ -903,18 +1077,26 @@ export function createApiApp(): Express {
         : planId === 'profissional'
         ? 'Profissional'
         : 'Básico';
+    let resolvedHandle = (process.env.INFINITEPAY_HANDLE || '').trim().replace(/^\$/, '');
 
-    // Prefer authoritative Firestore plan price when Admin Firestore is permitted
+    // Prefer authoritative Firestore plan price and optional plan tag/handle when Admin Firestore is permitted
     if (adminDb) {
       try {
         const planSnap = await adminDb.collection('plans').doc(planId).get();
         if (planSnap.exists) {
-          const planData = planSnap.data() as { priceMonthly?: number; name?: string };
+          const planData = planSnap.data() as {
+            priceMonthly?: number;
+            name?: string;
+            infinitePayPlanCode?: string;
+          };
           if (typeof planData.priceMonthly === 'number' && planData.priceMonthly > 0) {
             numericPrice = planData.priceMonthly;
           }
           if (typeof planData.name === 'string' && planData.name.trim()) {
             resolvedPlanName = planData.name.trim().slice(0, 60);
+          }
+          if (!resolvedHandle && typeof planData.infinitePayPlanCode === 'string' && planData.infinitePayPlanCode.trim()) {
+            resolvedHandle = planData.infinitePayPlanCode.trim().replace(/^\$/, '');
           }
         }
       } catch {
@@ -927,68 +1109,110 @@ export function createApiApp(): Express {
       return;
     }
 
-    const appUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
-    const payerEmail = req.user?.email || '';
+    const amountCents = Math.round(numericPrice * 100);
+    const orderNsu = buildInfinitePayOrderNsu(tenantId, planId);
+    const rawAppUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+    const normalizedAppUrl = rawAppUrl.replace(/\/$/, '');
+    const payerEmail = (req.user?.email || '').trim();
+    const payerName = typeof req.user?.name === 'string' ? req.user.name.trim().slice(0, 100) : '';
 
-    const mpPayload: Record<string, unknown> = {
-      reason: `LIMA TRANSPORTES GESTÃO - Plano ${resolvedPlanName}`,
-      external_reference: `${tenantId}:${planId}`,
-      payer_email: payerEmail,
-      auto_recurring: {
-        frequency: 1,
-        frequency_type: 'months',
-        transaction_amount: Number(numericPrice.toFixed(2)),
-        currency_id: 'BRL',
-      },
-      back_url: `${appUrl.replace(/\/$/, '')}/assinatura?mp_return=1`,
+    const ipPayload: Record<string, unknown> = {
+      order_nsu: orderNsu,
+      items: [
+        {
+          quantity: 1,
+          price: amountCents,
+          description: `LIMA TRANSPORTES GESTÃO - Plano ${resolvedPlanName}`,
+        },
+      ],
+      redirect_url: `${normalizedAppUrl}/assinatura?ip_return=1&order_nsu=${encodeURIComponent(orderNsu)}`,
     };
 
-    if (appUrl.startsWith('https://')) {
-      mpPayload.notification_url = `${appUrl.replace(/\/$/, '')}/api/mercadopago/webhook`;
+    if (resolvedHandle) {
+      ipPayload.handle = resolvedHandle;
+    }
+    if (payerEmail || payerName) {
+      ipPayload.customer = {
+        ...(payerName ? { name: payerName } : {}),
+        ...(payerEmail ? { email: payerEmail } : {}),
+      };
+    }
+    if (normalizedAppUrl.startsWith('https://')) {
+      const webhookToken = (process.env.INFINITEPAY_WEBHOOK_TOKEN || '').trim();
+      ipPayload.webhook_url = webhookToken
+        ? `${normalizedAppUrl}/api/infinitepay/webhook?token=${encodeURIComponent(webhookToken)}`
+        : `${normalizedAppUrl}/api/infinitepay/webhook`;
     }
 
     try {
-      const mpRes = await fetch('https://api.mercadopago.com/preapproval', {
+      const ipRes = await httpFetch(`${INFINITEPAY_API_BASE_URL}/links`, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${accessToken}`,
+          'X-Api-Key': apiKey,
           'Content-Type': 'application/json',
+          Accept: 'application/json',
         },
-        body: JSON.stringify(mpPayload),
+        body: JSON.stringify(ipPayload),
+        signal: AbortSignal.timeout(10_000),
       });
 
-      const mpData = (await mpRes.json()) as Record<string, unknown>;
-      if (!mpRes.ok) {
-        res.status(mpRes.status).json({
-          error: typeof mpData.message === 'string' ? mpData.message : 'Erro ao criar assinatura no Mercado Pago.',
+      const ipData = (await ipRes.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!ipRes.ok) {
+        res.status(ipRes.status).json({
+          error:
+            typeof ipData.message === 'string'
+              ? ipData.message
+              : typeof ipData.error === 'string'
+              ? ipData.error
+              : 'Erro ao gerar link de pagamento na InfinitePay.',
         });
         return;
       }
 
+      const rawUrl =
+        typeof ipData.url === 'string'
+          ? ipData.url
+          : typeof ipData.checkout_url === 'string'
+          ? ipData.checkout_url
+          : typeof ipData.link === 'string'
+          ? ipData.link
+          : '';
+
+      if (!rawUrl.startsWith('https://')) {
+        res.status(502).json({
+          error: 'A API da InfinitePay não retornou uma URL HTTPS válida de checkout.',
+        });
+        return;
+      }
+
+      const slug = typeof ipData.slug === 'string' ? ipData.slug : '';
+
       res.json({
-        id: mpData.id,
-        initPoint: mpData.init_point,
-        status: mpData.status,
+        orderNsu,
+        slug,
+        checkoutUrl: rawUrl,
+        amountCents,
       });
     } catch {
-      res.status(502).json({ error: 'Falha de comunicação com a API do Mercado Pago.' });
+      res.status(502).json({ error: 'Falha de comunicação com a API da InfinitePay.' });
     }
   });
 
-  async function handleVerifyMercadoPagoResource(req: AuthenticatedRequest, res: Response) {
-    const accessToken = process.env.MERCADOPAGO_ACCESS_TOKEN;
-    if (!accessToken) {
+  app.post('/api/infinitepay/verify-payment', authGuard, async (req: AuthenticatedRequest, res) => {
+    const apiKey = (process.env.INFINITEPAY_API_KEY || '').trim();
+    if (!apiKey) {
       res.status(503).json({
         configured: false,
-        error: 'Credenciais do Mercado Pago não configuradas no servidor (MERCADOPAGO_ACCESS_TOKEN).',
+        error: 'Chave da InfinitePay não configurada no servidor (INFINITEPAY_API_KEY).',
       });
       return;
     }
 
-    const { tenantId, preapprovalId, paymentId } = req.body as {
+    const { tenantId, orderNsu, transactionNsu, slug } = req.body as {
       tenantId?: unknown;
-      preapprovalId?: unknown;
-      paymentId?: unknown;
+      orderNsu?: unknown;
+      transactionNsu?: unknown;
+      slug?: unknown;
     };
 
     if (!isValidId(tenantId)) {
@@ -996,145 +1220,342 @@ export function createApiApp(): Express {
       return;
     }
 
-    const isPaymentLookup = isValidId(paymentId);
-    const resourceId = isPaymentLookup ? paymentId : preapprovalId;
-    if (!isValidId(resourceId)) {
-      res.status(400).json({ error: 'Informe preapprovalId ou paymentId válido para verificação.' });
+    const parsedOrder = parseInfinitePayOrderNsu(orderNsu);
+    if (!parsedOrder) {
+      res.status(400).json({ error: 'Informe um identificador de pedido (orderNsu) válido.' });
+      return;
+    }
+    if (parsedOrder.tenantId !== tenantId) {
+      res.status(403).json({ error: 'Este pagamento não pertence à empresa autenticada.' });
       return;
     }
 
-    const mpUrl = isPaymentLookup
-      ? `https://api.mercadopago.com/v1/payments/${encodeURIComponent(resourceId)}`
-      : `https://api.mercadopago.com/preapproval/${encodeURIComponent(resourceId)}`;
+    const cleanSlug = typeof slug === 'string' ? slug.trim().slice(0, 160) : '';
+    const cleanTxNsu = typeof transactionNsu === 'string' ? transactionNsu.trim().slice(0, 160) : '';
 
-    try {
-      const mpRes = await fetch(mpUrl, {
-        headers: { Authorization: `Bearer ${accessToken}` },
+    const check = await verifyInfinitePayPaymentServerSide(
+      {
+        apiKey,
+        orderNsu: String(orderNsu).trim(),
+        handle: process.env.INFINITEPAY_HANDLE,
+        transactionNsu: cleanTxNsu || undefined,
+        slug: cleanSlug || undefined,
+      },
+      httpFetch
+    );
+
+    if (!check.ok) {
+      res.status(check.httpStatus).json({
+        error: check.error || 'Falha ao consultar status do pagamento na InfinitePay.',
       });
-      const mpData = (await mpRes.json()) as Record<string, unknown>;
-      if (!mpRes.ok) {
-        res.status(mpRes.status).json({
-          error: typeof mpData.message === 'string' ? mpData.message : 'Cobrança não encontrada no Mercado Pago.',
-        });
-        return;
-      }
-
-      const extRef = typeof mpData.external_reference === 'string' ? mpData.external_reference : '';
-      const [refTenantId, refPlanId] = extRef.split(':');
-      if (refTenantId !== tenantId) {
-        res.status(403).json({ error: 'Pagamento/assinatura não pertence à empresa autenticada.' });
-        return;
-      }
-
-      const mpStatus = typeof mpData.status === 'string' ? mpData.status : 'unknown';
-      const mappedTenantStatus = mapMpStatusToTenantStatus(mpStatus);
-      const syncResult = await trySyncTenantInFirestore(tenantId, refPlanId || '', resourceId, mpStatus);
-
-      res.json({
-        verifiedByServer: true,
-        resourceId,
-        mpStatus,
-        approved: mappedTenantStatus === 'active',
-        mappedTenantStatus,
-        syncedToFirestore: syncResult.synced,
-        syncNote: syncResult.reason || null,
-      });
-    } catch {
-      res.status(502).json({ error: 'Falha ao consultar status real no Mercado Pago.' });
+      return;
     }
-  }
 
-  app.post('/api/mercadopago/sync-status', verifyFirebaseUser, handleVerifyMercadoPagoResource);
-  app.post('/api/mercadopago/verify-payment', verifyFirebaseUser, handleVerifyMercadoPagoResource);
+    const mappedTenantStatus = mapInfinitePayStatusToTenantStatus(check.paymentStatus, check.paid);
+    const syncResult = await trySyncTenantInFirestore(
+      tenantId,
+      parsedOrder.planId,
+      String(orderNsu).trim(),
+      cleanSlug,
+      check.paymentStatus,
+      check.paid
+    );
 
-  app.post('/api/mercadopago/webhook', async (req, res) => {
-    const dataId = String(req.query['data.id'] || req.body?.data?.id || '');
-    const eventType = String(req.query.type || req.body?.type || req.body?.topic || 'unknown');
+    res.json({
+      verifiedByServer: true,
+      orderNsu: String(orderNsu).trim(),
+      slug: cleanSlug,
+      paymentStatus: check.paymentStatus,
+      paid: check.paid,
+      approved: mappedTenantStatus === 'active',
+      captureMethod: check.captureMethod || null,
+      mappedTenantStatus,
+      syncedToFirestore: syncResult.synced,
+      syncNote: syncResult.reason || null,
+    });
+  });
 
-    if (!verifyMercadoPagoSignature(req, dataId)) {
+  app.post('/api/infinitepay/webhook', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const orderNsu = typeof body.order_nsu === 'string' ? body.order_nsu.trim() : '';
+    const slug =
+      typeof body.invoice_slug === 'string'
+        ? body.invoice_slug.trim()
+        : typeof body.slug === 'string'
+        ? body.slug.trim()
+        : '';
+    const transactionNsu = typeof body.transaction_nsu === 'string' ? body.transaction_nsu.trim() : '';
+    const eventType =
+      typeof body.event === 'string'
+        ? body.event.trim()
+        : typeof body.status === 'string'
+        ? body.status.trim()
+        : 'payment_event';
+
+    const webhookTokenConfigured = Boolean((process.env.INFINITEPAY_WEBHOOK_TOKEN || '').trim());
+    if (webhookTokenConfigured && !verifyInfinitePayWebhookToken(req)) {
       pushWebhookLog({
         id: crypto.randomUUID(),
         receivedAt: new Date().toISOString(),
         eventType,
-        resourceId: dataId || '-',
+        resourceId: orderNsu || '-',
         tenantId: '-',
         planId: '-',
-        mpStatus: 'rejected_signature',
+        paymentStatus: 'rejected_token',
         signatureValid: false,
         firestoreSynced: false,
-        note: 'Assinatura HMAC x-signature inválida ou ausente.',
+        note: 'Token de autenticação do webhook InfinitePay ausente ou inválido.',
       });
-      res.status(401).json({ error: 'Assinatura de webhook inválida.' });
+      res.status(401).json({ error: 'Token de webhook InfinitePay inválido.' });
       return;
     }
 
-    const accessToken = process.env.MERCADOPAGO_ACCESS_TOKEN;
-    if (!accessToken) {
-      res.status(503).json({ error: 'MERCADOPAGO_ACCESS_TOKEN não configurado.' });
-      return;
-    }
-
-    try {
-      const isPreapproval = eventType.includes('preapproval') || eventType.includes('subscription');
-      const endpoint = isPreapproval
-        ? `https://api.mercadopago.com/preapproval/${encodeURIComponent(dataId)}`
-        : `https://api.mercadopago.com/v1/payments/${encodeURIComponent(dataId)}`;
-
-      const mpRes = await fetch(endpoint, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-      const mpData = (await mpRes.json()) as Record<string, unknown>;
-
-      if (!mpRes.ok) {
-        pushWebhookLog({
-          id: crypto.randomUUID(),
-          receivedAt: new Date().toISOString(),
-          eventType,
-          resourceId: dataId,
-          tenantId: '-',
-          planId: '-',
-          mpStatus: `api_error_${mpRes.status}`,
-          signatureValid: true,
-          firestoreSynced: false,
-          note: 'Falha ao validar recurso na API do Mercado Pago.',
-        });
-        res.status(502).json({ error: 'Falha ao consultar recurso no Mercado Pago.' });
-        return;
-      }
-
-      const extRef = typeof mpData.external_reference === 'string' ? mpData.external_reference : '';
-      const [tenantId = '', planId = ''] = extRef.split(':');
-      const mpStatus = typeof mpData.status === 'string' ? mpData.status : 'unknown';
-
-      const syncResult = await trySyncTenantInFirestore(tenantId, planId, dataId, mpStatus);
-
+    const parsedOrder = parseInfinitePayOrderNsu(orderNsu);
+    if (!parsedOrder) {
       pushWebhookLog({
         id: crypto.randomUUID(),
         receivedAt: new Date().toISOString(),
         eventType,
-        resourceId: dataId,
-        tenantId: tenantId || '-',
-        planId: planId || '-',
-        mpStatus,
-        signatureValid: true,
-        firestoreSynced: syncResult.synced,
-        note: syncResult.synced
-          ? 'Assinatura sincronizada no Firestore.'
-          : syncResult.reason || 'Aguardando IAM/Superadmin.',
+        resourceId: orderNsu || '-',
+        tenantId: '-',
+        planId: '-',
+        paymentStatus: 'rejected_order_nsu',
+        signatureValid: false,
+        firestoreSynced: false,
+        note: 'Payload de webhook rejeitado: order_nsu ausente ou fora do padrão da plataforma.',
       });
+      res.status(401).json({ error: 'Payload de webhook InfinitePay inválido ou não autorizado.' });
+      return;
+    }
 
-      res.status(200).json({ received: true, mpStatus, synced: syncResult.synced });
-    } catch {
-      res.status(500).json({ error: 'Erro interno ao processar webhook.' });
+    const apiKey = (process.env.INFINITEPAY_API_KEY || '').trim();
+    if (!apiKey) {
+      res.status(503).json({ error: 'INFINITEPAY_API_KEY não configurada no servidor.' });
+      return;
+    }
+
+    // Never trust unauthenticated webhook payload fields directly:
+    // always confirm payment status directly with InfinitePay's /payment_check API.
+    const check = await verifyInfinitePayPaymentServerSide(
+      {
+        apiKey,
+        orderNsu,
+        handle: process.env.INFINITEPAY_HANDLE,
+        transactionNsu: transactionNsu || undefined,
+        slug: slug || undefined,
+      },
+      httpFetch
+    );
+
+    if (!check.ok) {
+      pushWebhookLog({
+        id: crypto.randomUUID(),
+        receivedAt: new Date().toISOString(),
+        eventType,
+        resourceId: orderNsu,
+        tenantId: parsedOrder.tenantId,
+        planId: parsedOrder.planId,
+        paymentStatus: check.paymentStatus,
+        signatureValid: false,
+        firestoreSynced: false,
+        note: 'Falha ao confirmar transação na API /payment_check da InfinitePay.',
+      });
+      res.status(502).json({ error: 'Falha ao confirmar pagamento na API da InfinitePay.' });
+      return;
+    }
+
+    const syncResult = await trySyncTenantInFirestore(
+      parsedOrder.tenantId,
+      parsedOrder.planId,
+      orderNsu,
+      slug,
+      check.paymentStatus,
+      check.paid
+    );
+
+    pushWebhookLog({
+      id: crypto.randomUUID(),
+      receivedAt: new Date().toISOString(),
+      eventType,
+      resourceId: orderNsu,
+      tenantId: parsedOrder.tenantId,
+      planId: parsedOrder.planId,
+      paymentStatus: check.paymentStatus,
+      signatureValid: true,
+      firestoreSynced: syncResult.synced,
+      note: syncResult.synced
+        ? `Pagamento confirmado via InfinitePay (${check.captureMethod || 'checkout'}) e sincronizado no Firestore.`
+        : syncResult.reason || 'Aguardando IAM/Superadmin.',
+    });
+
+    res.status(200).json({
+      received: true,
+      paid: check.paid,
+      paymentStatus: check.paymentStatus,
+      synced: syncResult.synced,
+    });
+  });
+
+  app.get('/api/admin/webhook-events', authGuard, superAdminGuard, (_req, res) => {
+    res.json({
+      infinitePayConfigured: Boolean((process.env.INFINITEPAY_API_KEY || '').trim()),
+      infinitePayHandleConfigured: Boolean((process.env.INFINITEPAY_HANDLE || '').trim()),
+      webhookTokenConfigured: Boolean((process.env.INFINITEPAY_WEBHOOK_TOKEN || '').trim()),
+      events: recentWebhookLogs,
+    });
+  });
+
+  // --- Superadmin Configurable CPF Providers (AES-256-GCM encrypted, masked GET, POST-only) ---
+  app.get('/api/admin/providers', authGuard, superAdminGuard, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const providers = await cpfProviderService.listProviders();
+    const auditLogs = await cpfProviderService.listAuditLogs(30);
+    res.json({
+      providers,
+      auditLogs,
+      allowedFields: ALLOWED_INTERNAL_CPF_FIELDS,
+      masterKeyConfigured: cpfProviderService.crypto.isMasterKeyConfigured,
+      saltConfigured: cpfProviderService.crypto.isSaltConfigured,
+    });
+  });
+
+  app.get('/api/admin/providers/audit-logs', authGuard, superAdminGuard, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 50;
+    const auditLogs = await cpfProviderService.listAuditLogs(limit);
+    res.json({ auditLogs });
+  });
+
+  app.post('/api/admin/providers', authGuard, superAdminGuard, async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const body = req.body as Record<string, unknown>;
+      const created = await cpfProviderService.createProvider(
+        {
+          nome: typeof body.nome === 'string' ? body.nome : '',
+          baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : '',
+          metodo: typeof body.metodo === 'string' ? body.metodo : 'POST',
+          authTipo: (typeof body.authTipo === 'string' ? body.authTipo : 'bearer') as
+            | 'bearer'
+            | 'apikey'
+            | 'mtls'
+            | 'basic',
+          authSegredo: typeof body.authSegredo === 'string' ? body.authSegredo : undefined,
+          pathTemplate: typeof body.pathTemplate === 'string' ? body.pathTemplate : '/consulta',
+          requestTemplate:
+            body.requestTemplate && typeof body.requestTemplate === 'object'
+              ? (body.requestTemplate as Record<string, unknown>)
+              : undefined,
+          responsePath: typeof body.responsePath === 'string' ? body.responsePath : '',
+          fieldMap:
+            body.fieldMap && typeof body.fieldMap === 'object'
+              ? (body.fieldMap as Record<string, string>)
+              : {},
+          camposPermitidos: Array.isArray(body.camposPermitidos)
+            ? body.camposPermitidos.filter((v): v is string => typeof v === 'string')
+            : [],
+          ativo: body.ativo === true,
+        },
+        req.user?.email || req.user?.uid || 'superadmin'
+      );
+      res.status(201).json({ provider: created });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Dados inválidos para cadastrar provedor.',
+      });
     }
   });
 
-  app.get('/api/admin/webhook-events', verifyFirebaseUser, requireSuperAdmin, (_req, res) => {
-    res.json({
-      mercadopagoConfigured: Boolean(process.env.MERCADOPAGO_ACCESS_TOKEN),
-      webhookSecretConfigured: Boolean(process.env.MERCADOPAGO_WEBHOOK_SECRET),
-      events: recentWebhookLogs,
-    });
+  app.patch('/api/admin/providers/:id', authGuard, superAdminGuard, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const id = req.params.id || '';
+    if (!isValidId(id)) {
+      res.status(400).json({ error: 'ID de provedor inválido.' });
+      return;
+    }
+    try {
+      const body = req.body as Record<string, unknown>;
+      if (typeof body.metodo === 'string' && body.metodo.toUpperCase() !== 'POST') {
+        res.status(400).json({ error: 'Método fixo em POST por conformidade LGPD (nunca GET).' });
+        return;
+      }
+      const updated = await cpfProviderService.updateProvider(id, {
+        nome: typeof body.nome === 'string' ? body.nome : undefined,
+        baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
+        authTipo:
+          typeof body.authTipo === 'string'
+            ? (body.authTipo as 'bearer' | 'apikey' | 'mtls' | 'basic')
+            : undefined,
+        authSegredo: typeof body.authSegredo === 'string' ? body.authSegredo : undefined,
+        pathTemplate: typeof body.pathTemplate === 'string' ? body.pathTemplate : undefined,
+        requestTemplate:
+          body.requestTemplate && typeof body.requestTemplate === 'object'
+            ? (body.requestTemplate as Record<string, unknown>)
+            : undefined,
+        responsePath: typeof body.responsePath === 'string' ? body.responsePath : undefined,
+        fieldMap:
+          body.fieldMap && typeof body.fieldMap === 'object'
+            ? (body.fieldMap as Record<string, string>)
+            : undefined,
+        camposPermitidos: Array.isArray(body.camposPermitidos)
+          ? body.camposPermitidos.filter((v): v is string => typeof v === 'string')
+          : undefined,
+        ativo: typeof body.ativo === 'boolean' ? body.ativo : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Provedor não encontrado.' });
+        return;
+      }
+      res.json({ provider: updated });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Dados inválidos ao atualizar provedor.',
+      });
+    }
+  });
+
+  app.patch('/api/admin/providers/:id/ativar', authGuard, superAdminGuard, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const id = req.params.id || '';
+    if (!isValidId(id)) {
+      res.status(400).json({ error: 'ID de provedor inválido.' });
+      return;
+    }
+    const body = req.body as { ativo?: unknown };
+    const ativo = typeof body.ativo === 'boolean' ? body.ativo : true;
+    const updated = await cpfProviderService.setProviderActive(id, ativo);
+    if (!updated) {
+      res.status(404).json({ error: 'Provedor não encontrado.' });
+      return;
+    }
+    res.json({ provider: updated });
+  });
+
+  app.post('/api/admin/providers/:id/testar', authGuard, superAdminGuard, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const id = req.params.id || '';
+    if (!isValidId(id)) {
+      res.status(400).json({ ok: false, motivo: 'ID de provedor inválido.' });
+      return;
+    }
+    const result = await cpfProviderService.testarProvider(id);
+    res.status(200).json(result);
+  });
+
+  app.delete('/api/admin/providers/:id', authGuard, superAdminGuard, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const id = req.params.id || '';
+    if (!isValidId(id)) {
+      res.status(400).json({ error: 'ID de provedor inválido.' });
+      return;
+    }
+    const deleted = await cpfProviderService.deleteProvider(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Provedor não encontrado.' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   return app;

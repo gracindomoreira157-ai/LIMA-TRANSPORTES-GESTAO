@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { addDoc, collection, deleteDoc, doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { Pencil, Plus, Search, Trash2, Truck, X } from 'lucide-react';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
+import { formatBrazilianPhoneMask } from '../../lib/brDocuments';
 import {
   VEHICLE_STATUS_LABELS,
   type Plan,
@@ -78,7 +79,7 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
     setYear(v.year ? String(v.year) : '2022');
     setType(v.type);
     setDriverName(v.driverName || '');
-    setDriverPhone(v.driverPhone || '');
+    setDriverPhone(formatBrazilianPhoneMask(v.driverPhone || ''));
     setCapacityKg(v.capacityKg ? String(v.capacityKg) : '0');
     setStatus(v.status);
     setNotes(v.notes || '');
@@ -369,9 +370,13 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({
                 <div>
                   <label className="block text-xs font-medium text-neutral-700 mb-1">Telefone Motorista</label>
                   <input
-                    type="text"
+                    type="tel"
+                    inputMode="tel"
+                    autoComplete="tel"
+                    maxLength={15}
                     value={driverPhone}
-                    onChange={(e) => setDriverPhone(e.target.value)}
+                    onChange={(e) => setDriverPhone(formatBrazilianPhoneMask(e.target.value))}
+                    placeholder="(11) 99999-9999"
                     className="w-full px-3 py-2 text-sm font-mono border border-neutral-300 rounded-lg"
                   />
                 </div>

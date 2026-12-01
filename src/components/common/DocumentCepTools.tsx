@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, AlertTriangle, Loader2, Search, ShieldCheck } from 'lucide-react';
 import { formatCepMask, lookupAddressByCep, normalizeCepDigits, type CepLookupResult } from '../../lib/cep';
 import {
@@ -37,15 +37,16 @@ export const DocumentLookupField: React.FC<DocumentLookupFieldProps> = ({
   const lastFetchedCnpjRef = useRef('');
   const abortRef = useRef<AbortController | null>(null);
 
-  const digits = value.replace(/\D/g, '');
-  const showCnpjLookupBtn = mode === 'cnpj' || (mode === 'cpf_or_cnpj' && digits.length > 11);
+  const alnum = normalizeCnpjDigits(value);
+  const isPureShortCpf = mode === 'cpf_or_cnpj' && alnum.length > 0 && alnum.length <= 11 && /^\d+$/.test(alnum);
+  const showCnpjLookupBtn = mode === 'cnpj' || (mode === 'cpf_or_cnpj' && !isPureShortCpf);
 
   const runCnpjLookup = async (raw: string) => {
-    const cnpjDigits = normalizeCnpjDigits(raw);
-    if (!isValidCnpj(cnpjDigits)) {
+    const cnpjNormalized = normalizeCnpjDigits(raw);
+    if (!isValidCnpj(cnpjNormalized)) {
       setFeedback({
         type: 'error',
-        text: 'CNPJ inválido. Verifique os 14 dígitos e os dígitos verificadores.',
+        text: 'CNPJ inválido. Informe os 14 caracteres válidos antes de consultar.',
       });
       return;
     }
@@ -56,11 +57,11 @@ export const DocumentLookupField: React.FC<DocumentLookupFieldProps> = ({
 
     setLoading(true);
     setFeedback(null);
-    lastFetchedCnpjRef.current = cnpjDigits;
+    lastFetchedCnpjRef.current = cnpjNormalized;
 
     try {
-      const data = await lookupCnpjData(cnpjDigits, controller.signal);
-      onChangeValue(data.cnpj || formatCnpjMask(cnpjDigits));
+      const data = await lookupCnpjData(cnpjNormalized, controller.signal);
+      onChangeValue(data.cnpj || formatCnpjMask(cnpjNormalized));
       onCnpjFound?.(data);
       setFeedback({
         type: 'success',
@@ -86,7 +87,7 @@ export const DocumentLookupField: React.FC<DocumentLookupFieldProps> = ({
         : mode === 'cnpj'
         ? formatCnpjMask(raw)
         : formatCpfOrCnpjMask(raw);
-    const nextDigits = masked.replace(/\D/g, '');
+    const nextNormalized = mode === 'cpf' ? normalizeCpfDigits(masked) : normalizeCnpjDigits(masked);
     onChangeValue(masked);
 
     if (mode === 'cpf') {
@@ -94,15 +95,15 @@ export const DocumentLookupField: React.FC<DocumentLookupFieldProps> = ({
       return;
     }
 
-    if (nextDigits.length < 14) {
+    if (nextNormalized.length < 14) {
       lastFetchedCnpjRef.current = '';
-      if (mode === 'cnpj' || nextDigits.length <= 11) {
+      if (mode === 'cnpj' || nextNormalized.length <= 11) {
         setFeedback(null);
       }
     }
 
-    if (nextDigits.length === 14 && nextDigits !== lastFetchedCnpjRef.current) {
-      void runCnpjLookup(nextDigits);
+    if (nextNormalized.length === 14 && nextNormalized !== lastFetchedCnpjRef.current) {
+      void runCnpjLookup(nextNormalized);
     }
   };
 
@@ -112,7 +113,7 @@ export const DocumentLookupField: React.FC<DocumentLookupFieldProps> = ({
       <div className="flex items-center gap-1.5">
         <input
           type="text"
-          inputMode="numeric"
+          inputMode={mode === 'cpf' ? 'numeric' : 'text'}
           maxLength={mode === 'cpf' ? 14 : 18}
           value={value}
           onChange={(e) => handleChange(e.target.value)}
@@ -122,7 +123,7 @@ export const DocumentLookupField: React.FC<DocumentLookupFieldProps> = ({
               ? '000.000.000-00'
               : mode === 'cnpj'
               ? '00.000.000/0001-00'
-              : '000.000.000-00 ou CNPJ')
+              : '000.000.000-00 ou 00.000.000/0001-00')
           }
           className="w-full px-3 py-2 text-sm font-mono bg-white border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
         />
@@ -131,7 +132,7 @@ export const DocumentLookupField: React.FC<DocumentLookupFieldProps> = ({
             type="button"
             disabled={loading}
             onClick={() => void runCnpjLookup(value)}
-            title="Consultar CNPJ na BrasilAPI"
+            title="Consultar CNPJ na BrasilAPI (Receita Federal)"
             className="inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-neutral-950 hover:bg-neutral-800 text-white text-xs font-semibold rounded-lg transition-colors disabled:opacity-60 shrink-0"
           >
             {loading ? (
@@ -139,7 +140,7 @@ export const DocumentLookupField: React.FC<DocumentLookupFieldProps> = ({
             ) : (
               <Search className="w-3.5 h-3.5 text-emerald-400" />
             )}
-            <span className="hidden sm:inline">{loading ? 'Consultando...' : 'CNPJ'}</span>
+            <span>{loading ? 'Buscando...' : 'CNPJ'}</span>
           </button>
         )}
       </div>
@@ -285,23 +286,61 @@ interface CnpjInfoCardProps {
 
 export const CnpjInfoCard: React.FC<CnpjInfoCardProps> = ({ data }) => {
   if (!data) return null;
+  const formattedOpeningDate =
+    data.openingDate && /^\d{4}-\d{2}-\d{2}$/.test(data.openingDate)
+      ? `${data.openingDate.slice(8, 10)}/${data.openingDate.slice(5, 7)}/${data.openingDate.slice(0, 4)}`
+      : data.openingDate;
+  const formattedCapital =
+    typeof data.shareCapital === 'number' && data.shareCapital > 0
+      ? data.shareCapital.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
+      : '';
+
   return (
-    <div className="p-3 rounded-lg bg-neutral-950 text-white border border-neutral-800 text-xs space-y-1.5">
+    <div className="p-3.5 rounded-lg bg-neutral-950 text-white border border-neutral-800 text-xs space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-semibold text-emerald-400">
           Dados Receita Federal (BrasilAPI)
         </span>
-        {data.registrationStatus && (
-          <span className="font-mono text-[11px] text-emerald-300">
-            Situação: {data.registrationStatus}
-          </span>
-        )}
+        <div className="flex items-center gap-2 font-mono text-[11px]">
+          {data.branchType && <span className="text-neutral-300">{data.branchType}</span>}
+          {data.registrationStatus && (
+            <span className="text-emerald-300">Situação: {data.registrationStatus}</span>
+          )}
+        </div>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-neutral-300">
+        <div className="sm:col-span-2">
+          <span className="text-neutral-400">Razão social: </span>
+          <span className="text-white font-semibold">{data.legalName}</span>
+        </div>
         {data.tradeName && (
           <div>
             <span className="text-neutral-400">Nome fantasia: </span>
             <span className="text-white font-medium">{data.tradeName}</span>
+          </div>
+        )}
+        {formattedOpeningDate && (
+          <div>
+            <span className="text-neutral-400">Abertura: </span>
+            <span className="text-white font-mono">{formattedOpeningDate}</span>
+          </div>
+        )}
+        {data.companySize && (
+          <div>
+            <span className="text-neutral-400">Porte: </span>
+            <span className="text-white">{data.companySize}</span>
+          </div>
+        )}
+        {formattedCapital && (
+          <div>
+            <span className="text-neutral-400">Capital social: </span>
+            <span className="text-emerald-300 font-mono">{formattedCapital}</span>
+          </div>
+        )}
+        {data.legalNature && (
+          <div className="sm:col-span-2">
+            <span className="text-neutral-400">Natureza jurídica: </span>
+            <span className="text-white">{data.legalNature}</span>
           </div>
         )}
         {data.primaryCnae && (
@@ -317,12 +356,25 @@ export const CnpjInfoCard: React.FC<CnpjInfoCardProps> = ({ data }) => {
               {[
                 data.street,
                 data.number ? `nº ${data.number}` : '',
+                data.complement,
                 data.neighborhood,
                 data.city && data.state ? `${data.city}/${data.state}` : data.city,
                 data.cep ? `CEP ${data.cep}` : '',
               ]
                 .filter(Boolean)
                 .join(' · ')}
+            </span>
+          </div>
+        )}
+        {data.partners && data.partners.length > 0 && (
+          <div className="sm:col-span-2 pt-1 border-t border-neutral-800">
+            <span className="text-neutral-400">Quadro societário (QSA): </span>
+            <span className="text-white">
+              {data.partners
+                .slice(0, 3)
+                .map((p) => (p.role ? `${p.name} (${p.role})` : p.name))
+                .join('; ')}
+              {data.partners.length > 3 ? ` +${data.partners.length - 3}` : ''}
             </span>
           </div>
         )}
@@ -344,20 +396,109 @@ export const CpfLookupConsentBox: React.FC<CpfLookupConsentBoxProps> = ({
 }) => {
   const digits = normalizeCpfDigits(cpf);
   const valid = isValidCpf(digits);
-  const [lgpdConsent, setLgpdConsent] = useState(false);
+  const [lgpdConsent, setLgpdConsent] = useState(true);
   const [birthDateInput, setBirthDateInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(
     null
   );
   const [resolvedBirthDate, setResolvedBirthDate] = useState('');
+  const [resolvedName, setResolvedName] = useState('');
+
+  // Skip auto-fetching an already-saved CPF when opening an edit modal;
+  // auto-fetch as soon as the user enters or changes to a valid 11-digit CPF.
+  const lastFetchedCpfRef = useRef(digits.length === 11 && valid ? digits : '');
+  const abortRef = useRef<AbortController | null>(null);
+  const onResultRef = useRef(onResult);
+  onResultRef.current = onResult;
+  const getIdTokenRef = useRef(getIdToken);
+  getIdTokenRef.current = getIdToken;
+  const birthDateRef = useRef(birthDateInput);
+  birthDateRef.current = birthDateInput;
+
+  const runCpfLookup = async (targetDigits: string, consentFlag: boolean) => {
+    if (targetDigits.length !== 11 || !isValidCpf(targetDigits) || !consentFlag) {
+      return;
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setLoading(true);
+    setFeedback(null);
+    lastFetchedCpfRef.current = targetDigits;
+
+    try {
+      const token = await getIdTokenRef.current();
+      const res = await lookupCpfData({
+        cpf: targetDigits,
+        birthDate: birthDateRef.current || undefined,
+        lgpdConsent: consentFlag,
+        idToken: token,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      onResultRef.current(res);
+      if (res.name) setResolvedName(res.name);
+      if (res.birthDate) setResolvedBirthDate(res.birthDate);
+      setFeedback({
+        type: res.authorizedConsultationAvailable ? 'success' : 'info',
+        text: res.name
+          ? `Dados preenchidos automaticamente: ${res.name}`
+          : res.message,
+      });
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Erro ao consultar CPF.',
+      });
+    } finally {
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (digits.length < 11) {
+      abortRef.current?.abort();
+      lastFetchedCpfRef.current = '';
+      setFeedback(null);
+      setResolvedBirthDate('');
+      setResolvedName('');
+      setLoading(false);
+      return;
+    }
+
+    if (!valid || !lgpdConsent || digits === lastFetchedCpfRef.current) {
+      return;
+    }
+
+    // Short debounce so typing a 14-digit CNPJ in a combined CPF/CNPJ field
+    // does not fire a premature CPF lookup on digit 11.
+    const timer = window.setTimeout(() => {
+      void runCpfLookup(digits, lgpdConsent);
+    }, 450);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [digits, valid, lgpdConsent]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   if (digits.length === 0) return null;
 
   if (digits.length < 11) {
     return (
       <p className="text-[11px] text-neutral-500">
-        Digite os 11 dígitos do CPF para validação automática.
+        Digite os 11 dígitos do CPF para validação e preenchimento automático.
       </p>
     );
   }
@@ -371,39 +512,21 @@ export const CpfLookupConsentBox: React.FC<CpfLookupConsentBoxProps> = ({
     );
   }
 
-  const handleConsultCpf = async () => {
-    setLoading(true);
-    setFeedback(null);
-    try {
-      const token = await getIdToken();
-      const res = await lookupCpfData({
-        cpf: digits,
-        birthDate: birthDateInput || undefined,
-        lgpdConsent,
-        idToken: token,
-      });
-      onResult(res);
-      if (res.birthDate) setResolvedBirthDate(res.birthDate);
-      setFeedback({
-        type: res.authorizedConsultationAvailable ? 'success' : 'info',
-        text: res.message,
-      });
-    } catch (err) {
-      setFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Erro ao consultar CPF.',
-      });
-    } finally {
-      setLoading(false);
-    }
-  };
+  const formattedBirthDateBR =
+    resolvedBirthDate && /^\d{4}-\d{2}-\d{2}$/.test(resolvedBirthDate)
+      ? `${resolvedBirthDate.slice(8, 10)}/${resolvedBirthDate.slice(5, 7)}/${resolvedBirthDate.slice(0, 4)}`
+      : resolvedBirthDate;
 
   return (
     <div className="p-3 rounded-lg bg-neutral-50 border border-neutral-200 space-y-2.5 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700">
-          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-          CPF válido (dígitos verificadores conferem)
+          {loading ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+          )}
+          {loading ? 'Consultando CPF na API...' : 'CPF válido (consulta automática ativa)'}
         </span>
         <span className="inline-flex items-center gap-1 text-[11px] text-neutral-500">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
@@ -436,8 +559,8 @@ export const CpfLookupConsentBox: React.FC<CpfLookupConsentBoxProps> = ({
           <button
             type="button"
             disabled={loading || !lgpdConsent}
-            onClick={() => void handleConsultCpf()}
-            title="Consultar CPF em integração autorizada"
+            onClick={() => void runCpfLookup(digits, lgpdConsent)}
+            title="Consultar CPF novamente na API"
             className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 bg-neutral-950 hover:bg-neutral-800 text-white text-xs font-semibold rounded-lg transition-colors disabled:opacity-50 shrink-0"
           >
             {loading ? (
@@ -450,9 +573,18 @@ export const CpfLookupConsentBox: React.FC<CpfLookupConsentBoxProps> = ({
         </div>
       </div>
 
-      {resolvedBirthDate && (
-        <div className="text-[11px] font-mono text-neutral-700">
-          Data de nascimento retornada (exibição temporária): <strong>{resolvedBirthDate}</strong>
+      {(resolvedName || formattedBirthDateBR) && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-neutral-700 bg-white px-2.5 py-1.5 rounded border border-neutral-200">
+          {resolvedName && (
+            <span>
+              Nome: <strong className="text-neutral-950">{resolvedName}</strong>
+            </span>
+          )}
+          {formattedBirthDateBR && (
+            <span className="font-mono">
+              Nascimento: <strong className="text-neutral-950">{formattedBirthDateBR}</strong>
+            </span>
+          )}
         </div>
       )}
 

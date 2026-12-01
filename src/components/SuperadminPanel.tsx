@@ -28,6 +28,7 @@ import {
   Ban,
   CheckCircle2,
   CreditCard,
+  KeyRound,
   Layers,
   LayoutDashboard,
   LifeBuoy,
@@ -41,14 +42,18 @@ import {
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Truck,
   Unlock,
+  UserCircle,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import { DIRTY_DOZEN_SECURITY_CASES } from '../../firestore.rules.test';
 import { useAuth } from '../contexts/AuthContext';
-import { OperationType, db, handleFirestoreError } from '../lib/firebase';
+import { OperationType, db, handleFirestoreError, isConfiguredSuperAdminEmail } from '../lib/firebase';
+import { CpfProvidersAdminView } from './admin/CpfProvidersAdminView';
+import { AccountProfileView } from './common/AccountProfileView';
 import {
   DEFAULT_PLATFORM_ADMIN_PERMISSIONS,
   hasPlatformPermission,
@@ -76,7 +81,16 @@ import {
   type UserProfile,
 } from '../types/domain';
 
-type AdminTab = 'overview' | 'tenants' | 'plans' | 'invoices' | 'support' | 'admins' | 'security';
+type AdminTab =
+  | 'overview'
+  | 'tenants'
+  | 'plans'
+  | 'invoices'
+  | 'support'
+  | 'admins'
+  | 'cpf_providers'
+  | 'security'
+  | 'profile';
 const PLATFORM_PERM_KEYS = Object.keys(PLATFORM_PERMISSION_LABELS) as PlatformPermissionKey[];
 
 interface WebhookLogItem {
@@ -86,7 +100,7 @@ interface WebhookLogItem {
   resourceId: string;
   tenantId: string;
   planId: string;
-  mpStatus: string;
+  paymentStatus: string;
   signatureValid: boolean;
   firestoreSynced: boolean;
   note: string;
@@ -98,9 +112,16 @@ interface IsolationCheckResult {
   detail: string;
 }
 
-export const SuperadminPanel: React.FC = () => {
+interface SuperadminPanelProps {
+  onSwitchToCompanyWorkspace?: () => void;
+}
+
+export const SuperadminPanel: React.FC<SuperadminPanelProps> = ({
+  onSwitchToCompanyWorkspace,
+}) => {
   const {
     firebaseUser,
+    userProfile,
     effectiveRole,
     isSuperAdmin,
     platformAdminDoc,
@@ -141,7 +162,7 @@ export const SuperadminPanel: React.FC = () => {
   const [planVehicles, setPlanVehicles] = useState('');
   const [planFreights, setPlanFreights] = useState('');
   const [planTagline, setPlanTagline] = useState('');
-  const [planMpId, setPlanMpId] = useState('');
+  const [planInfinitePayCode, setPlanInfinitePayCode] = useState('');
   const [savingPlan, setSavingPlan] = useState(false);
 
   // Invoice creator modal
@@ -165,7 +186,11 @@ export const SuperadminPanel: React.FC = () => {
 
   // Webhook & Security state
   const [webhookEvents, setWebhookEvents] = useState<WebhookLogItem[]>([]);
-  const [mpStatusInfo, setMpStatusInfo] = useState<{ mp: boolean; secret: boolean } | null>(null);
+  const [infinitePayStatusInfo, setInfinitePayStatusInfo] = useState<{
+    apiKey: boolean;
+    handle: boolean;
+    webhookToken: boolean;
+  } | null>(null);
   const [isolationResults, setIsolationResults] = useState<IsolationCheckResult[]>([]);
   const [runningIsolationTest, setRunningIsolationTest] = useState(false);
 
@@ -296,13 +321,15 @@ export const SuperadminPanel: React.FC = () => {
       });
       if (res.ok) {
         const data = (await res.json()) as {
-          mercadopagoConfigured: boolean;
-          webhookSecretConfigured: boolean;
+          infinitePayConfigured: boolean;
+          infinitePayHandleConfigured: boolean;
+          webhookTokenConfigured: boolean;
           events: WebhookLogItem[];
         };
-        setMpStatusInfo({
-          mp: data.mercadopagoConfigured,
-          secret: data.webhookSecretConfigured,
+        setInfinitePayStatusInfo({
+          apiKey: data.infinitePayConfigured,
+          handle: data.infinitePayHandleConfigured,
+          webhookToken: data.webhookTokenConfigured,
         });
         setWebhookEvents(data.events || []);
       }
@@ -417,7 +444,7 @@ export const SuperadminPanel: React.FC = () => {
     setPlanVehicles(String(p.maxVehicles));
     setPlanFreights(String(p.maxFreightsPerMonth));
     setPlanTagline(p.tagline);
-    setPlanMpId(p.mpPreapprovalPlanId || '');
+    setPlanInfinitePayCode(p.infinitePayPlanCode || '');
   };
 
   const handleSavePlan = async (e: React.FormEvent) => {
@@ -436,7 +463,7 @@ export const SuperadminPanel: React.FC = () => {
         maxVehicles: Math.max(1, Number(planVehicles) || 5),
         maxFreightsPerMonth: Math.max(1, Number(planFreights) || 50),
         features: editingPlan.features,
-        mpPreapprovalPlanId: planMpId.trim().slice(0, 128),
+        infinitePayPlanCode: planInfinitePayCode.trim().slice(0, 128),
         active: true,
         updatedAt: serverTimestamp(),
       });
@@ -470,7 +497,8 @@ export const SuperadminPanel: React.FC = () => {
       paidAt: invStatus === 'paid' ? todayISO() : '',
       paymentMethod: invMethod,
       status: invStatus,
-      mpPaymentId: '',
+      infinitePayTransactionNsu: '',
+      infinitePaySlug: '',
       notes: 'Lançamento administrativo',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -589,7 +617,7 @@ export const SuperadminPanel: React.FC = () => {
 
     // 2. Verify superadmin protection
     const nonBootstrapAdmins = users.filter(
-      (u) => u.role === 'SUPER_ADMIN' && u.email !== firebaseUser?.email
+      (u) => u.role === 'SUPER_ADMIN' && !isConfiguredSuperAdminEmail(u.email)
     );
     results.push({
       name: 'Proteção contra escalonamento de privilégios',
@@ -600,38 +628,38 @@ export const SuperadminPanel: React.FC = () => {
           : `${nonBootstrapAdmins.length} conta(s) adicional(is) com role SUPER_ADMIN detectada(s).`,
     });
 
-    // 3. Verify webhook endpoint rejects unauthenticated/unsigned POST
+    // 3. Verify webhook endpoint rejects unauthenticated/malformed POST
     try {
-      const unsignedRes = await fetch('/api/mercadopago/webhook', {
+      const unsignedRes = await fetch('/api/infinitepay/webhook', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'subscription_preapproval', data: { id: 'fake_123' } }),
+        body: JSON.stringify({ event: 'paid', order_nsu: 'fake_123' }),
       });
       results.push({
-        name: 'Validação de assinatura HMAC em /api/mercadopago/webhook',
+        name: 'Validação de segurança em /api/infinitepay/webhook',
         passed: unsignedRes.status === 401,
         detail:
           unsignedRes.status === 401
-            ? 'Webhook rejeitou payload sem assinatura válida com HTTP 401.'
+            ? 'Webhook InfinitePay rejeitou payload inválido/não autorizado com HTTP 401.'
             : `Resposta inesperada: HTTP ${unsignedRes.status}`,
       });
     } catch {
       results.push({
-        name: 'Validação de assinatura HMAC em /api/mercadopago/webhook',
+        name: 'Validação de segurança em /api/infinitepay/webhook',
         passed: false,
         detail: 'Não foi possível testar o endpoint de webhook.',
       });
     }
 
-    // 4. Verify unauthenticated call to create-subscription fails with 401
+    // 4. Verify unauthenticated call to create-checkout fails with 401
     try {
-      const noAuthRes = await fetch('/api/mercadopago/create-subscription', {
+      const noAuthRes = await fetch('/api/infinitepay/create-checkout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tenantId: 'ten_test', planId: 'basico', priceMonthly: 1 }),
       });
       results.push({
-        name: 'Proteção de rota backend (/api/mercadopago/create-subscription)',
+        name: 'Proteção de rota backend (/api/infinitepay/create-checkout)',
         passed: noAuthRes.status === 401,
         detail:
           noAuthRes.status === 401
@@ -734,10 +762,22 @@ export const SuperadminPanel: React.FC = () => {
       allowed: isSuperAdmin,
     },
     {
+      id: 'cpf_providers',
+      label: 'Provedores de Consulta CPF',
+      icon: KeyRound,
+      allowed: isSuperAdmin,
+    },
+    {
       id: 'security',
       label: 'Webhooks e Isolamento',
       icon: ShieldCheck,
       allowed: isSuperAdmin,
+    },
+    {
+      id: 'profile',
+      label: 'Meu Perfil',
+      icon: UserCircle,
+      allowed: true,
     },
   ];
 
@@ -807,8 +847,31 @@ export const SuperadminPanel: React.FC = () => {
           })}
         </nav>
 
-        <div className="p-4 border-t border-neutral-800">
-          <div className="text-[11px] text-neutral-400 truncate mb-2">{firebaseUser?.email}</div>
+        <div className="p-4 border-t border-neutral-800 space-y-1.5">
+          <button
+            type="button"
+            onClick={() => setActiveTab('profile')}
+            className={`w-full text-left px-2.5 py-2 rounded-lg transition-colors ${
+              activeTab === 'profile'
+                ? 'bg-neutral-800 text-white'
+                : 'hover:bg-neutral-900 text-neutral-300'
+            }`}
+          >
+            <div className="text-xs font-semibold text-white truncate">
+              {userProfile?.displayName || firebaseUser?.displayName || 'Minha Conta'}
+            </div>
+            <div className="text-[11px] text-neutral-400 truncate">{firebaseUser?.email}</div>
+          </button>
+          {onSwitchToCompanyWorkspace && (
+            <button
+              type="button"
+              onClick={onSwitchToCompanyWorkspace}
+              className="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-300 hover:text-white hover:bg-neutral-900 rounded-lg border border-neutral-800"
+            >
+              <Truck className="w-4 h-4 shrink-0" />
+              Minha Transportadora
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void logout()}
@@ -857,7 +920,20 @@ export const SuperadminPanel: React.FC = () => {
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-neutral-800">
+            <div className="p-4 border-t border-neutral-800 space-y-1.5">
+              {onSwitchToCompanyWorkspace && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onSwitchToCompanyWorkspace();
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2.5 text-sm font-semibold text-emerald-300 hover:text-white hover:bg-neutral-900 rounded-lg border border-neutral-800"
+                >
+                  <Truck className="w-4 h-4 shrink-0" />
+                  Minha Transportadora
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void logout()}
@@ -887,23 +963,38 @@ export const SuperadminPanel: React.FC = () => {
             </h1>
           </div>
 
-          {canManageBilling && (
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
-              onClick={() => {
-                if (tenants[0]) {
-                  setInvTenantId(tenants[0].id);
-                  const p = plans.find((pl) => pl.id === tenants[0].planId);
-                  setInvAmount(p ? String(p.priceMonthly) : '99.90');
-                }
-                setInvoiceModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0"
+              onClick={() => setActiveTab('profile')}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                activeTab === 'profile'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-white border-neutral-200 text-neutral-700 hover:bg-neutral-100'
+              }`}
+              title="Editar perfil da conta"
             >
-              <Plus className="w-3.5 h-3.5" />
-              Lançar Mensalidade
+              <UserCircle className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Meu Perfil</span>
             </button>
-          )}
+            {canManageBilling && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (tenants[0]) {
+                    setInvTenantId(tenants[0].id);
+                    const p = plans.find((pl) => pl.id === tenants[0].planId);
+                    setInvAmount(p ? String(p.priceMonthly) : '99.90');
+                  }
+                  setInvoiceModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Lançar Mensalidade
+              </button>
+            )}
+          </div>
         </header>
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1400px] w-full mx-auto space-y-6">
@@ -1508,30 +1599,51 @@ export const SuperadminPanel: React.FC = () => {
 
           {activeTab === 'security' && isSuperAdmin && (
             <div className="space-y-6">
-              {/* Mercado Pago Webhook Diagnostics */}
+              {/* InfinitePay Webhook Diagnostics */}
               <div className="bg-white border border-neutral-200 rounded-xl p-6 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <h3 className="text-sm font-bold text-neutral-950">
-                      Mercado Pago — Webhooks Validados (Backend Seguro)
+                      InfinitePay — Webhooks e Confirmação Server-Side (/payment_check)
                     </h3>
                     <p className="text-xs text-neutral-500">
-                      Endpoint: <code className="font-mono">/api/mercadopago/webhook</code> · Assinatura HMAC-SHA256
+                      Endpoint: <code className="font-mono">/api/infinitepay/webhook</code> · Validação direta na API InfinitePay
                     </p>
                   </div>
-                  <div className="flex items-center gap-3 text-xs">
-                    <span className={mpStatusInfo?.mp ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
-                      Access Token: {mpStatusInfo?.mp ? 'Configurado' : 'Pendente'}
+                  <div className="flex flex-wrap items-center gap-3 text-xs">
+                    <span
+                      className={
+                        infinitePayStatusInfo?.apiKey
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-amber-700 font-semibold'
+                      }
+                    >
+                      API Key: {infinitePayStatusInfo?.apiKey ? 'Configurada' : 'Pendente'}
                     </span>
-                    <span className={mpStatusInfo?.secret ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
-                      Webhook Secret: {mpStatusInfo?.secret ? 'Configurado' : 'Pendente'}
+                    <span
+                      className={
+                        infinitePayStatusInfo?.handle
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-neutral-500 font-medium'
+                      }
+                    >
+                      InfiniteTag: {infinitePayStatusInfo?.handle ? 'Configurada' : 'Opcional'}
+                    </span>
+                    <span
+                      className={
+                        infinitePayStatusInfo?.webhookToken
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-neutral-500 font-medium'
+                      }
+                    >
+                      Token Webhook: {infinitePayStatusInfo?.webhookToken ? 'Ativo' : 'Opcional'}
                     </span>
                   </div>
                 </div>
 
                 {webhookEvents.length === 0 ? (
                   <div className="p-6 text-center text-xs text-neutral-500 border border-dashed border-neutral-200 rounded-lg">
-                    Nenhum evento de webhook recebido nesta sessão do servidor.
+                    Nenhum evento de webhook InfinitePay recebido nesta sessão do servidor.
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
@@ -1539,10 +1651,10 @@ export const SuperadminPanel: React.FC = () => {
                       <thead>
                         <tr className="border-b border-neutral-200 bg-neutral-50 text-[11px] font-semibold text-neutral-500">
                           <th className="py-2 px-3">Recebido</th>
-                          <th className="py-2 px-3">Tipo</th>
+                          <th className="py-2 px-3">Evento</th>
                           <th className="py-2 px-3">Tenant</th>
-                          <th className="py-2 px-3">HMAC</th>
-                          <th className="py-2 px-3">Status MP</th>
+                          <th className="py-2 px-3">Validação</th>
+                          <th className="py-2 px-3">Status InfinitePay</th>
                           <th className="py-2 px-3">Observação</th>
                         </tr>
                       </thead>
@@ -1554,10 +1666,10 @@ export const SuperadminPanel: React.FC = () => {
                             <td className="py-2 px-3 font-mono">{ev.tenantId}</td>
                             <td className="py-2 px-3 font-semibold">
                               <span className={ev.signatureValid ? 'text-emerald-700' : 'text-red-600'}>
-                                {ev.signatureValid ? 'Válida' : 'Rejeitada'}
+                                {ev.signatureValid ? 'Confirmada' : 'Rejeitada'}
                               </span>
                             </td>
-                            <td className="py-2 px-3 font-mono">{ev.mpStatus}</td>
+                            <td className="py-2 px-3 font-mono">{ev.paymentStatus}</td>
                             <td className="py-2 px-3 text-neutral-600">{ev.note}</td>
                           </tr>
                         ))}
@@ -1637,6 +1749,12 @@ export const SuperadminPanel: React.FC = () => {
               </div>
             </div>
           )}
+
+          {activeTab === 'cpf_providers' && isSuperAdmin && (
+            <CpfProvidersAdminView getIdToken={getIdToken} />
+          )}
+
+          {activeTab === 'profile' && <AccountProfileView />}
         </main>
       </div>
 
@@ -1848,12 +1966,13 @@ export const SuperadminPanel: React.FC = () => {
               </div>
               <div>
                 <label className="block text-xs font-medium text-neutral-700 mb-1">
-                  ID Plano Mercado Pago (Opcional)
+                  InfiniteTag / Código InfinitePay (Opcional)
                 </label>
                 <input
                   type="text"
-                  value={planMpId}
-                  onChange={(e) => setPlanMpId(e.target.value)}
+                  value={planInfinitePayCode}
+                  onChange={(e) => setPlanInfinitePayCode(e.target.value)}
+                  placeholder="Ex.: sua-infinitetag (sem $)"
                   className="w-full px-3 py-2 text-sm font-mono border border-neutral-300 rounded-lg"
                 />
               </div>
@@ -1964,7 +2083,7 @@ export const SuperadminPanel: React.FC = () => {
                       <option value="dinheiro">Dinheiro</option>
                       <option value="cartao">Cartão</option>
                       <option value="transferencia">Transferência</option>
-                      <option value="mercadopago">Mercado Pago</option>
+                      <option value="infinitepay">InfinitePay</option>
                     </select>
                   </div>
                 </div>
