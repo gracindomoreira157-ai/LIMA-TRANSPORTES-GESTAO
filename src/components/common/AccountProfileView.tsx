@@ -21,6 +21,7 @@ import {
   normalizeCnpjDigits,
 } from '../../lib/brDocuments';
 import { ROLE_LABELS } from '../../types/domain';
+import { CompanyLogoUploaderField } from './CompanyLogoControl';
 
 function getInitials(name?: string | null, email?: string | null): string {
   const source = (name || email || 'U').trim();
@@ -60,6 +61,7 @@ export const AccountProfileView: React.FC = () => {
   const [companyPhone, setCompanyPhone] = useState('');
   const [companyCity, setCompanyCity] = useState('');
   const [companyState, setCompanyState] = useState('');
+  const [companyLogoDataUrl, setCompanyLogoDataUrl] = useState('');
   const [lookingUpCnpj, setLookingUpCnpj] = useState(false);
   const [savingCompany, setSavingCompany] = useState(false);
   const [companySuccess, setCompanySuccess] = useState<string | null>(null);
@@ -86,6 +88,7 @@ export const AccountProfileView: React.FC = () => {
     setCompanyPhone(formatBrazilianPhoneMask(tenant.phone || ''));
     setCompanyCity(tenant.city || '');
     setCompanyState((tenant.state || '').toUpperCase().slice(0, 2));
+    setCompanyLogoDataUrl(tenant.logoDataUrl || '');
   }, [tenant]);
 
   const providerIds = useMemo(
@@ -173,6 +176,7 @@ export const AccountProfileView: React.FC = () => {
         phone: formatBrazilianPhoneMask(companyPhone),
         city: companyCity.trim(),
         state: companyState.trim().toUpperCase().slice(0, 2),
+        logoDataUrl: companyLogoDataUrl,
       });
       setCompanySuccess('Dados da transportadora atualizados com sucesso.');
     } catch (err) {
@@ -410,6 +414,19 @@ export const AccountProfileView: React.FC = () => {
 
           <form onSubmit={handleSaveCompany} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <CompanyLogoUploaderField
+                tenant={{
+                  ...tenant,
+                  companyName: companyName || tenant.companyName,
+                  cnpj: companyCnpj || tenant.cnpj,
+                  phone: companyPhone || tenant.phone,
+                  city: companyCity || tenant.city,
+                  state: companyState || tenant.state,
+                }}
+                value={companyLogoDataUrl}
+                onChange={setCompanyLogoDataUrl}
+              />
+
               <div className="sm:col-span-2">
                 <label className="block text-xs font-medium text-neutral-700 mb-1">
                   Nome da Transportadora *

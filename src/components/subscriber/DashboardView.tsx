@@ -13,6 +13,7 @@ import { computeMovingBudgetDashboardMetrics } from '../../lib/movingBudgets';
 import {
   FREIGHT_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
+  abbreviateAddress,
   formatBRL,
   formatDateBR,
   type Client,
@@ -20,6 +21,8 @@ import {
   type FreightExpense,
   type GeneralExpense,
   type MovingBudget,
+  type MovingBudgetExpense,
+  type Quote,
   type Receivable,
   type Revenue,
   type Vehicle,
@@ -33,7 +36,9 @@ interface DashboardViewProps {
   receivables: Receivable[];
   clients: Client[];
   vehicles: Vehicle[];
+  quotes?: Quote[];
   movingBudgets?: MovingBudget[];
+  movingBudgetExpenses?: MovingBudgetExpense[];
   canAccessMovingBudgets?: boolean;
   onNavigate: (tab: string) => void;
 }
@@ -46,16 +51,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   receivables,
   clients,
   vehicles,
+  quotes = [],
   movingBudgets = [],
+  movingBudgetExpenses = [],
   canAccessMovingBudgets = false,
   onNavigate,
 }) => {
-  const totalFreightRevenue = freights
-    .filter((f) => f.status !== 'cancelled')
-    .reduce((acc, f) => acc + f.freightValue, 0);
-  const totalFreightExpenses = freights
-    .filter((f) => f.status !== 'cancelled')
-    .reduce((acc, f) => acc + f.totalExpenses, 0);
+  const activeFreights = freights.filter((f) => f.status !== 'cancelled');
+  const totalFreightRevenue = activeFreights.reduce((acc, f) => acc + f.freightValue, 0);
+  const totalFreightExpenses = activeFreights.reduce((acc, f) => acc + f.totalExpenses, 0);
   const totalFreightProfit = totalFreightRevenue - totalFreightExpenses;
 
   const extraRevenues = revenues
@@ -80,9 +84,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     monthMap.set(key, current);
   };
 
-  freights
-    .filter((f) => f.status !== 'cancelled')
-    .forEach((f) => addToMonth(f.departureDate, f.freightValue, f.totalExpenses));
+  activeFreights.forEach((f) => addToMonth(f.departureDate, f.freightValue, f.totalExpenses));
   generalExpenses.forEach((g) => addToMonth(g.date, 0, g.amount));
   revenues
     .filter((r) => !r.freightId)
@@ -99,7 +101,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const recentFreights = freights.slice(0, 5);
   const pendingReceivables = receivables.filter((r) => r.status !== 'paid').slice(0, 5);
   const activeVehicles = vehicles.filter((v) => v.status !== 'maintenance').length;
-  const movingMetrics = computeMovingBudgetDashboardMetrics(movingBudgets);
+  const movingMetrics = computeMovingBudgetDashboardMetrics(movingBudgets, movingBudgetExpenses);
+
+  // Freight Quotes KPIs (isolated in dedicated Indicadores de Orçamentos de Fretes panel)
+  const approvedAndConvertedQuotes = quotes.filter(
+    (q) => q.status === 'approved' || q.status === 'converted'
+  );
+  const quotesApprovedRevenue = approvedAndConvertedQuotes.reduce(
+    (acc, q) => acc + (Number(q.freightPrice) || 0),
+    0
+  );
+  const quotesApprovedCost = approvedAndConvertedQuotes.reduce(
+    (acc, q) => acc + (Number(q.estimatedCost) || 0),
+    0
+  );
+  const quotesApprovedProfit = quotesApprovedRevenue - quotesApprovedCost;
+  const quotesAverageMargin =
+    quotesApprovedRevenue > 0 ? (quotesApprovedProfit / quotesApprovedRevenue) * 100 : 0;
+  const quotesSentCount = quotes.filter((q) => q.status === 'sent').length;
+  const quotesRejectedCount = quotes.filter((q) => q.status === 'rejected').length;
 
   return (
     <div className="space-y-6">
@@ -114,7 +134,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {formatBRL(totalFreightRevenue)}
           </div>
           <div className="mt-1.5 text-xs text-neutral-500 tabular-nums">
-            {freights.filter((f) => f.status !== 'cancelled').length} fretes registrados
+            {activeFreights.length} fretes registrados
           </div>
         </div>
 
@@ -166,6 +186,80 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </div>
 
+      {/* Freight Quotes KPIs */}
+      {canAccessMovingBudgets && (
+        <div className="bg-white border border-neutral-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <FileText className="w-4 h-4 text-emerald-600" />
+              <h2 className="text-sm font-bold text-neutral-950">Indicadores de Orçamentos de Fretes</h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('orcamentos')}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:text-emerald-800 whitespace-nowrap shrink-0"
+            >
+              Abrir Orçamentos
+              <ArrowUpRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
+            <div className="p-3.5 rounded-lg border border-neutral-200 bg-neutral-50/70">
+              <div className="text-[11px] font-medium text-neutral-500">Total de orçamentos</div>
+              <div className="mt-1 text-xl font-mono font-bold text-neutral-950 tabular-nums">
+                {quotes.length}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-neutral-200 bg-neutral-50/70">
+              <div className="text-[11px] font-medium text-neutral-500">Orçamentos enviados</div>
+              <div className="mt-1 text-xl font-mono font-bold text-amber-700 tabular-nums">
+                {quotesSentCount}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-neutral-200 bg-neutral-50/70">
+              <div className="text-[11px] font-medium text-neutral-500">Orçamentos aprovados</div>
+              <div className="mt-1 text-xl font-mono font-bold text-emerald-700 tabular-nums">
+                {approvedAndConvertedQuotes.length}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-neutral-200 bg-neutral-50/70">
+              <div className="text-[11px] font-medium text-neutral-500">Orçamentos recusados</div>
+              <div className="mt-1 text-xl font-mono font-bold text-red-600 tabular-nums">
+                {quotesRejectedCount}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-neutral-200 bg-neutral-50/70">
+              <div className="text-[11px] font-medium text-neutral-500">Faturamento aprovado</div>
+              <div className="mt-1 text-base sm:text-lg font-mono font-bold text-neutral-950 tabular-nums truncate">
+                {formatBRL(quotesApprovedRevenue)}
+              </div>
+              <div className="text-[10px] text-neutral-500 tabular-nums mt-0.5">
+                Custo est.: {formatBRL(quotesApprovedCost)}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-emerald-200 bg-emerald-50/60">
+              <div className="text-[11px] font-medium text-emerald-800">Lucro previsto fretes</div>
+              <div
+                className={`mt-1 text-base sm:text-lg font-mono font-bold tabular-nums truncate ${
+                  quotesApprovedProfit >= 0 ? 'text-emerald-700' : 'text-red-600'
+                }`}
+              >
+                {formatBRL(quotesApprovedProfit)}
+              </div>
+              <div className="text-[10px] text-emerald-700 tabular-nums mt-0.5">
+                Margem: {quotesAverageMargin.toFixed(1)}%
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Moving Budgets KPIs */}
       {canAccessMovingBudgets && (
         <div className="bg-white border border-neutral-200 rounded-xl p-5 space-y-4">
@@ -214,16 +308,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
 
             <div className="p-3.5 rounded-lg border border-neutral-200 bg-neutral-50/70">
-              <div className="text-[11px] font-medium text-neutral-500">Valor total em propostas</div>
+              <div className="text-[11px] font-medium text-neutral-500">Faturamento aprovado</div>
               <div className="mt-1 text-base sm:text-lg font-mono font-bold text-neutral-950 tabular-nums truncate">
-                {formatBRL(movingMetrics.totalProposedValue)}
+                {formatBRL(movingMetrics.approvedRevenue)}
+              </div>
+              <div className="text-[10px] text-neutral-500 tabular-nums mt-0.5">
+                Despesas: {formatBRL(movingMetrics.approvedExpenses)}
               </div>
             </div>
 
             <div className="p-3.5 rounded-lg border border-emerald-200 bg-emerald-50/60">
-              <div className="text-[11px] font-medium text-emerald-800">Valor convertido em fretes</div>
-              <div className="mt-1 text-base sm:text-lg font-mono font-bold text-emerald-700 tabular-nums truncate">
-                {formatBRL(movingMetrics.totalConvertedValue)}
+              <div className="text-[11px] font-medium text-emerald-800">Lucro líquido mudanças</div>
+              <div
+                className={`mt-1 text-base sm:text-lg font-mono font-bold tabular-nums truncate ${
+                  movingMetrics.approvedNetProfit >= 0 ? 'text-emerald-700' : 'text-red-600'
+                }`}
+              >
+                {formatBRL(movingMetrics.approvedNetProfit)}
+              </div>
+              <div className="text-[10px] text-emerald-700 tabular-nums mt-0.5">
+                Margem: {movingMetrics.averageMarginPercent.toFixed(1)}%
               </div>
             </div>
           </div>
@@ -379,8 +483,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <td className="py-2.5 px-4 text-neutral-800 max-w-[180px] truncate">
                       {f.clientName}
                     </td>
-                    <td className="py-2.5 px-4 text-neutral-600 whitespace-nowrap">
-                      {f.origin} → {f.destination}
+                    <td
+                      className="py-2.5 px-4 text-neutral-600 whitespace-nowrap"
+                      title={`${f.origin} → ${f.destination}`}
+                    >
+                      <div className="max-w-[220px] truncate text-[11px] font-medium">
+                        {abbreviateAddress(f.origin, 22)} → {abbreviateAddress(f.destination, 22)}
+                      </div>
                     </td>
                     <td className="py-2.5 px-4 text-neutral-700 whitespace-nowrap">
                       {FREIGHT_STATUS_LABELS[f.status]}

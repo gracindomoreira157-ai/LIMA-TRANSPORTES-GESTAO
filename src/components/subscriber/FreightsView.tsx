@@ -20,13 +20,11 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { useAuth } from '../../contexts/AuthContext';
 import { validateCpfOrCnpj, type CnpjLookupResult } from '../../lib/brDocuments';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
 import { buildFreightWhatsAppUrl, generateFreightPdf } from '../../lib/pdfAndWhatsApp';
 import {
   CnpjInfoCard,
-  CpfLookupConsentBox,
   DocumentLookupField,
   QuickCepField,
 } from '../common/DocumentCepTools';
@@ -35,6 +33,7 @@ import {
   FREIGHT_PAYMENT_STATUS_LABELS,
   FREIGHT_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
+  abbreviateAddress,
   addDaysISO,
   formatBRL,
   formatDateBR,
@@ -59,6 +58,7 @@ interface FreightsViewProps {
   clients: Client[];
   vehicles: Vehicle[];
   currentPlan?: Plan;
+  canAccessFinancial?: boolean;
   onUpgradePlan: () => void;
 }
 
@@ -70,9 +70,9 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
   clients,
   vehicles,
   currentPlan,
+  canAccessFinancial = true,
   onUpgradePlan,
 }) => {
-  const { getIdToken } = useAuth();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [modalOpen, setModalOpen] = useState(false);
@@ -80,6 +80,7 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
   const [editing, setEditing] = useState<Freight | null>(null);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
 
   // Freight form state
@@ -203,11 +204,38 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
     }
   };
 
+  const clampNumber = (raw: string | number, max: number): number => {
+    const n = typeof raw === 'number' ? raw : Number(String(raw ?? '').replace(',', '.'));
+    if (!Number.isFinite(n) || n < 0) return 0;
+    return Math.min(max, Math.round(n * 100) / 100);
+  };
+
+  const validPaymentMethods: PaymentMethod[] = ['pix', 'dinheiro', 'cartao', 'transferencia'];
+  const sanitizePaymentMethod = (m: unknown): PaymentMethod =>
+    validPaymentMethods.includes(m as PaymentMethod) ? (m as PaymentMethod) : 'pix';
+
   const handleSaveFreight = async (e: React.FormEvent) => {
     e.preventDefault();
     setModalError(null);
-    if (!clientName.trim() || !origin.trim() || !destination.trim()) {
-      setModalError('Informe cliente, origem e destino do frete.');
+    const cleanCode = code.trim().slice(0, 32);
+    const cleanClientName = clientName.trim().slice(0, 120);
+    const cleanOrigin = origin.trim().slice(0, 120);
+    const cleanDestination = destination.trim().slice(0, 120);
+
+    if (cleanCode.length < 2) {
+      setModalError('Informe um código válido com pelo menos 2 caracteres (ex.: FRT-2026-001).');
+      return;
+    }
+    if (cleanClientName.length < 1) {
+      setModalError('Informe o nome do cliente.');
+      return;
+    }
+    if (cleanOrigin.length < 2) {
+      setModalError('Informe a origem com pelo menos 2 caracteres.');
+      return;
+    }
+    if (cleanDestination.length < 2) {
+      setModalError('Informe o destino com pelo menos 2 caracteres.');
       return;
     }
     if (senderDoc.trim()) {
@@ -224,37 +252,44 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
         return;
       }
     }
+    const safeOwnerUid = (ownerUid || tenant.ownerUid || '').trim();
+    if (!safeOwnerUid) {
+      setModalError('Não foi possível identificar o proprietário da empresa. Recarregue a página.');
+      return;
+    }
+
     setSaving(true);
     const colPath = `tenants/${tenant.id}/freights`;
-    const numericValue = Math.max(0, Number(freightValue) || 0);
+    const numericValue = clampNumber(freightValue, 100000000);
     const currentExpenses = editing
       ? freightExpenses
           .filter((ex) => ex.freightId === editing.id)
           .reduce((acc, ex) => acc + ex.amount, 0)
       : 0;
-    const netProfit = Number((numericValue - currentExpenses).toFixed(2));
+    const clampedExpenses = clampNumber(currentExpenses, 100000000);
+    const netProfit = Math.max(-100000000, Math.min(100000000, Number((numericValue - clampedExpenses).toFixed(2))));
 
     try {
       const payload = {
-        code: code.trim().slice(0, 32),
-        clientId: clientId.slice(0, 128),
-        clientName: clientName.trim().slice(0, 120),
-        vehicleId: vehicleId.slice(0, 128),
+        code: cleanCode,
+        clientId: clientId.trim().slice(0, 128),
+        clientName: cleanClientName,
+        vehicleId: vehicleId.trim().slice(0, 128),
         vehiclePlate: vehiclePlate.trim().toUpperCase().slice(0, 16),
         driverName: driverName.trim().slice(0, 100),
-        origin: origin.trim().slice(0, 120),
-        destination: destination.trim().slice(0, 120),
-        distanceKm: Math.max(0, Number(distanceKm) || 0),
+        origin: cleanOrigin,
+        destination: cleanDestination,
+        distanceKm: clampNumber(distanceKm, 100000),
         cargoDescription: cargoDescription.trim().slice(0, 200),
-        weightKg: Math.max(0, Number(weightKg) || 0),
+        weightKg: clampNumber(weightKg, 1000000),
         freightValue: numericValue,
-        totalExpenses: Number(currentExpenses.toFixed(2)),
+        totalExpenses: clampedExpenses,
         netProfit,
-        paymentMethod,
+        paymentMethod: sanitizePaymentMethod(paymentMethod),
         paymentStatus,
         status,
-        departureDate,
-        deliveryDate,
+        departureDate: (departureDate || todayISO()).trim().slice(0, 32),
+        deliveryDate: (deliveryDate || '').trim().slice(0, 32),
         notes: notes.trim().slice(0, 600),
         updatedAt: serverTimestamp(),
       };
@@ -265,13 +300,17 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
         await addDoc(collection(db, colPath), {
           ...payload,
           tenantId: tenant.id,
-          ownerUid,
+          ownerUid: safeOwnerUid,
           createdAt: serverTimestamp(),
         });
       }
       setModalOpen(false);
     } catch (error) {
-      handleFirestoreError(error, editing ? OperationType.UPDATE : OperationType.CREATE, colPath);
+      handleFirestoreError(
+        error,
+        editing ? OperationType.UPDATE : OperationType.CREATE,
+        editing ? `${colPath}/${editing.id}` : colPath
+      );
     } finally {
       setSaving(false);
     }
@@ -280,8 +319,10 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
   const handleAddFreightExpense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!expenseModalFreight) return;
-    const amount = Number(expAmount);
-    if (!Number.isFinite(amount) || amount <= 0 || expDesc.trim().length < 2) return;
+    const amount = clampNumber(expAmount, 10000000);
+    const cleanDesc = expDesc.trim().slice(0, 160);
+    const safeOwnerUid = (ownerUid || tenant.ownerUid || '').trim();
+    if (amount <= 0 || cleanDesc.length < 2 || !safeOwnerUid) return;
 
     setSaving(true);
     const batch = writeBatch(db);
@@ -291,19 +332,22 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
     const existingSum = freightExpenses
       .filter((item) => item.freightId === expenseModalFreight.id)
       .reduce((acc, item) => acc + item.amount, 0);
-    const newTotalExpenses = Number((existingSum + amount).toFixed(2));
-    const newNetProfit = Number((expenseModalFreight.freightValue - newTotalExpenses).toFixed(2));
+    const newTotalExpenses = clampNumber(existingSum + amount, 100000000);
+    const newNetProfit = Math.max(
+      -100000000,
+      Math.min(100000000, Number((expenseModalFreight.freightValue - newTotalExpenses).toFixed(2)))
+    );
 
     batch.set(expRef, {
       tenantId: tenant.id,
-      ownerUid,
+      ownerUid: safeOwnerUid,
       freightId: expenseModalFreight.id,
-      freightCode: expenseModalFreight.code,
+      freightCode: (expenseModalFreight.code || 'FRT').trim().slice(0, 32),
       category: expCategory,
-      description: expDesc.trim().slice(0, 160),
+      description: cleanDesc,
       amount,
-      date: expDate,
-      paymentMethod: expMethod,
+      date: (expDate || todayISO()).trim().slice(0, 32),
+      paymentMethod: sanitizePaymentMethod(expMethod),
       notes: expNotes.trim().slice(0, 400),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -371,27 +415,60 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
   };
 
   const handleGenerateReceivable = async (f: Freight) => {
+    setFeedback(null);
+    setFeedbackError(null);
+
+    if (!canAccessFinancial) {
+      setFeedbackError('Seu usuário não tem permissão no módulo Financeiro para gerar contas a receber.');
+      return;
+    }
+
+    const safeAmount = clampNumber(f.freightValue, 100000000);
+    if (safeAmount <= 0) {
+      setFeedbackError(
+        `O frete ${f.code} está com valor zerado. Edite o frete e informe um valor maior que R$ 0,00 antes de gerar a conta a receber.`
+      );
+      return;
+    }
+
+    const safeOwnerUid = (ownerUid || tenant.ownerUid || '').trim();
+    if (!safeOwnerUid) {
+      setFeedbackError('Não foi possível identificar o proprietário da empresa. Recarregue a página.');
+      return;
+    }
+
+    const cleanCode = (f.code || 'FRT').trim().slice(0, 32);
+    const cleanOrigin = (f.origin || '').trim();
+    const cleanDestination = (f.destination || '').trim();
+    const routePart = cleanOrigin && cleanDestination ? ` (${cleanOrigin} -> ${cleanDestination})` : '';
+    const rawDescription = `Frete ${cleanCode}${routePart}`.trim();
+    const safeDescription = (rawDescription.length >= 2 ? rawDescription : `Frete ${cleanCode}`).slice(0, 160);
+    const safeClientName = ((f.clientName || '').trim() || 'Cliente').slice(0, 120);
+    const safeDueDate = ((f.deliveryDate || '').trim() || addDaysISO(15)).slice(0, 32);
+    const isPaid = f.paymentStatus === 'paid';
+
     const colPath = `tenants/${tenant.id}/receivables`;
     try {
       await addDoc(collection(db, colPath), {
         tenantId: tenant.id,
-        ownerUid,
-        description: `Frete ${f.code} (${f.origin} -> ${f.destination})`,
-        clientId: f.clientId || '',
-        clientName: f.clientName,
-        freightId: f.id,
-        freightCode: f.code,
-        amount: f.freightValue,
-        dueDate: f.deliveryDate || addDaysISO(15),
-        paidDate: '',
-        paymentMethod: f.paymentMethod,
-        status: f.paymentStatus === 'paid' ? 'paid' : 'pending',
+        ownerUid: safeOwnerUid,
+        description: safeDescription,
+        clientId: (f.clientId || '').trim().slice(0, 128),
+        clientName: safeClientName,
+        freightId: f.id.slice(0, 128),
+        freightCode: cleanCode,
+        amount: safeAmount,
+        dueDate: safeDueDate,
+        paidDate: isPaid ? todayISO() : '',
+        paymentMethod: sanitizePaymentMethod(f.paymentMethod),
+        status: isPaid ? 'paid' : 'pending',
         notes: 'Lançado automaticamente a partir do módulo de fretes.',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      setFeedback(`Conta a receber gerada para o frete ${f.code}.`);
+      setFeedback(`Conta a receber gerada para o frete ${cleanCode}.`);
     } catch (error) {
+      setFeedbackError('Não foi possível gerar a conta a receber. Verifique suas permissões financeiras.');
       handleFirestoreError(error, OperationType.CREATE, colPath);
     }
   };
@@ -469,6 +546,19 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
         </button>
       </div>
 
+      {feedbackError && (
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 flex items-center justify-between gap-3 text-xs text-red-800">
+          <span>{feedbackError}</span>
+          <button
+            type="button"
+            onClick={() => setFeedbackError(null)}
+            className="text-red-600 hover:text-red-900 font-semibold shrink-0"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
+
       {feedback && (
         <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 text-xs text-emerald-900">
           <span>{feedback}</span>
@@ -535,8 +625,13 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
                           {f.vehiclePlate || 'Sem placa'}{f.driverName ? ` · ${f.driverName}` : ''}
                         </div>
                       </td>
-                      <td className="py-3 px-4 text-neutral-700 whitespace-nowrap">
-                        {f.origin} → {f.destination}
+                      <td
+                        className="py-3 px-4 text-neutral-700 whitespace-nowrap"
+                        title={`${f.origin} → ${f.destination}`}
+                      >
+                        <div className="max-w-[220px] truncate text-[11px] font-medium">
+                          {abbreviateAddress(f.origin, 22)} → {abbreviateAddress(f.destination, 22)}
+                        </div>
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
                         <div className="font-semibold text-neutral-800">
@@ -576,14 +671,16 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
                           >
                             <Receipt className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleGenerateReceivable(f)}
-                            title="Gerar Conta a Receber"
-                            className="p-1.5 text-neutral-700 hover:text-neutral-950 hover:bg-neutral-100 rounded-md"
-                          >
-                            <Wallet className="w-3.5 h-3.5" />
-                          </button>
+                          {canAccessFinancial && (
+                            <button
+                              type="button"
+                              onClick={() => void handleGenerateReceivable(f)}
+                              title="Gerar Conta a Receber"
+                              className="p-1.5 text-neutral-700 hover:text-neutral-950 hover:bg-neutral-100 rounded-md"
+                            >
+                              <Wallet className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => generateFreightPdf(f, fExps, tenant)}
@@ -688,7 +785,7 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
                 </div>
               </div>
 
-              {/* Remetente & Destinatário: Consulta automática CPF / CNPJ / CEP */}
+              {/* Remetente & Destinatário: Consulta rápida CNPJ / CEP */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-3.5 rounded-xl bg-neutral-50 border border-neutral-200">
                 <div className="space-y-2.5">
                   <div className="text-xs font-bold text-neutral-950">
@@ -709,13 +806,6 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
                       if (data.city && data.state) {
                         setOrigin(`${data.city} - ${data.state}`);
                       }
-                    }}
-                  />
-                  <CpfLookupConsentBox
-                    cpf={senderDoc.replace(/\D/g, '').length <= 11 ? senderDoc : ''}
-                    getIdToken={getIdToken}
-                    onResult={(res) => {
-                      if (res.name && !clientName.trim()) setClientName(res.name);
                     }}
                   />
                   <CnpjInfoCard data={senderCnpjInfo} />
@@ -757,13 +847,6 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
                       if (!notes.trim()) {
                         setNotes(`Destinatário: ${data.legalName}`);
                       }
-                    }}
-                  />
-                  <CpfLookupConsentBox
-                    cpf={recipientDoc.replace(/\D/g, '').length <= 11 ? recipientDoc : ''}
-                    getIdToken={getIdToken}
-                    onResult={(res) => {
-                      if (res.name && !notes.trim()) setNotes(`Destinatário: ${res.name}`);
                     }}
                   />
                   <CnpjInfoCard data={recipientCnpjInfo} />
@@ -991,8 +1074,12 @@ export const FreightsView: React.FC<FreightsViewProps> = ({
                 <h3 className="text-base font-bold text-neutral-950">
                   Despesas Individuais — {expenseModalFreight.code}
                 </h3>
-                <p className="text-xs text-neutral-500">
-                  {expenseModalFreight.origin} → {expenseModalFreight.destination}
+                <p
+                  className="text-[11px] text-neutral-500 max-w-md truncate"
+                  title={`${expenseModalFreight.origin} → ${expenseModalFreight.destination}`}
+                >
+                  {abbreviateAddress(expenseModalFreight.origin, 26)} →{' '}
+                  {abbreviateAddress(expenseModalFreight.destination, 26)}
                 </p>
               </div>
               <button

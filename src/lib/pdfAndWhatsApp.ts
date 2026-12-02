@@ -20,6 +20,11 @@ import {
   calculateMovingBudgetTotals,
   formatMovingAddressFull,
 } from './movingBudgets';
+import {
+  computeFittedLogoRect,
+  extractImageDimensionsFromDataUrl,
+  getCompanyLogoFormat,
+} from './companyLogo';
 
 const autoTable =
   typeof autoTableImport === 'function'
@@ -41,6 +46,41 @@ function drawLimaTransportesLogo(doc: jsPDF, x: number, y: number) {
   doc.circle(x + 8.6, y + 8.6, 1, 'F');
 }
 
+function drawCompanyLogoOrFallback(doc: jsPDF, tenant: Tenant): number {
+  const logoDataUrl = tenant.logoDataUrl;
+  const format = logoDataUrl ? getCompanyLogoFormat(logoDataUrl) : null;
+
+  if (logoDataUrl && format) {
+    try {
+      const dims = extractImageDimensionsFromDataUrl(logoDataUrl);
+      const maxImgW = 24;
+      const maxImgH = 18;
+      const fitted = computeFittedLogoRect(dims, maxImgW, maxImgH);
+
+      const padX = 2;
+      const padY = 2;
+      const boxW = Math.max(14, fitted.width + padX * 2);
+      const boxH = Math.max(14, fitted.height + padY * 2);
+      const boxX = 14;
+      const boxY = (34 - boxH) / 2;
+
+      // Crisp white rounded badge so both dark and transparent logos stay sharp on jet-black header
+      doc.setFillColor(255, 255, 255);
+      doc.roundedRect(boxX, boxY, boxW, boxH, 2, 2, 'F');
+
+      const imgX = boxX + (boxW - fitted.width) / 2;
+      const imgY = boxY + (boxH - fitted.height) / 2;
+      doc.addImage(logoDataUrl, format, imgX, imgY, fitted.width, fitted.height, undefined, 'FAST');
+      return boxX + boxW + 4;
+    } catch {
+      // Fallback cleanly to default emblem if image bytes fail to decode
+    }
+  }
+
+  drawLimaTransportesLogo(doc, 14, 11);
+  return 30;
+}
+
 function addPdfHeader(doc: jsPDF, tenant: Tenant, docTitle: string, code: string) {
   // Black corporate header bar
   doc.setFillColor(10, 12, 13);
@@ -50,25 +90,30 @@ function addPdfHeader(doc: jsPDF, tenant: Tenant, docTitle: string, code: string
   doc.setFillColor(22, 163, 74);
   doc.rect(0, 34, 210, 2, 'F');
 
-  drawLimaTransportesLogo(doc, 14, 11);
+  const textX = drawCompanyLogoOrFallback(doc, tenant);
+  const maxTitleWidth = Math.max(60, 132 - textX);
 
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(14);
-  doc.text((tenant.companyName || 'LIMA TRANSPORTES').toUpperCase(), 30, 15);
+  doc.setFontSize(13.5);
+  const companyTitle = (tenant.companyName || 'LIMA TRANSPORTES').toUpperCase();
+  const titleLines = doc.splitTextToSize(companyTitle, maxTitleWidth) as string[];
+  doc.text(titleLines[0] || companyTitle, textX, 15);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
-  const companyMeta = [
-    'LIMA TRANSPORTES GESTÃO',
+  doc.setFontSize(8.2);
+  const metaParts = [
     tenant.cnpj ? `CNPJ: ${tenant.cnpj}` : null,
     tenant.phone ? `Tel: ${tenant.phone}` : null,
     tenant.city ? `${tenant.city}${tenant.state ? '/' + tenant.state : ''}` : null,
-  ]
-    .filter(Boolean)
-    .join('  ·  ');
+  ].filter(Boolean);
+
+  const companyMeta =
+    metaParts.length > 0 ? metaParts.join('  ·  ') : 'LIMA TRANSPORTES GESTÃO';
+
   doc.setTextColor(200, 210, 205);
-  doc.text(companyMeta, 30, 21.5);
+  const metaLines = doc.splitTextToSize(companyMeta, maxTitleWidth + 14) as string[];
+  doc.text(metaLines[0] || companyMeta, textX, 21.5);
 
   doc.setTextColor(34, 197, 94);
   doc.setFont('helvetica', 'bold');
@@ -80,7 +125,11 @@ function addPdfHeader(doc: jsPDF, tenant: Tenant, docTitle: string, code: string
   doc.text(code, 196, 22, { align: 'right' });
 }
 
-export function generateQuotePdf(quote: Quote, tenant: Tenant) {
+export function generateQuotePdf(
+  quote: Quote,
+  tenant: Tenant,
+  options: { save?: boolean } = { save: true }
+): jsPDF {
   const doc = new jsPDF();
   addPdfHeader(doc, tenant, 'ORÇAMENTO DE FRETE', quote.code);
 
@@ -132,12 +181,15 @@ export function generateQuotePdf(quote: Quote, tenant: Tenant) {
   doc.setFontSize(8);
   doc.setTextColor(148, 163, 184);
   doc.text(
-    `Documento emitido via LIMA TRANSPORTES GESTÃO em ${new Date().toLocaleDateString('pt-BR')}`,
+    `${(tenant.companyName || 'LIMA TRANSPORTES GESTÃO').toUpperCase()} · Emitido em ${new Date().toLocaleDateString('pt-BR')}`,
     14,
     285
   );
 
-  doc.save(`Orcamento_${quote.code}_${quote.clientName.replace(/\s+/g, '_')}.pdf`);
+  if (options.save !== false) {
+    doc.save(`Orcamento_${quote.code}_${quote.clientName.replace(/\s+/g, '_')}.pdf`);
+  }
+  return doc;
 }
 
 export function generateMovingBudgetPdf(

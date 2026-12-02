@@ -28,7 +28,6 @@ import {
   Ban,
   CheckCircle2,
   CreditCard,
-  KeyRound,
   Layers,
   LayoutDashboard,
   LifeBuoy,
@@ -52,7 +51,6 @@ import {
 import { DIRTY_DOZEN_SECURITY_CASES } from '../../firestore.rules.test';
 import { useAuth } from '../contexts/AuthContext';
 import { OperationType, db, handleFirestoreError, isConfiguredSuperAdminEmail } from '../lib/firebase';
-import { CpfProvidersAdminView } from './admin/CpfProvidersAdminView';
 import { AccountProfileView } from './common/AccountProfileView';
 import {
   DEFAULT_PLATFORM_ADMIN_PERMISSIONS,
@@ -88,7 +86,6 @@ type AdminTab =
   | 'invoices'
   | 'support'
   | 'admins'
-  | 'cpf_providers'
   | 'security'
   | 'profile';
 const PLATFORM_PERM_KEYS = Object.keys(PLATFORM_PERMISSION_LABELS) as PlatformPermissionKey[];
@@ -759,12 +756,6 @@ export const SuperadminPanel: React.FC<SuperadminPanelProps> = ({
       id: 'admins',
       label: 'Administradores da Plataforma',
       icon: Shield,
-      allowed: isSuperAdmin,
-    },
-    {
-      id: 'cpf_providers',
-      label: 'Provedores de Consulta CPF',
-      icon: KeyRound,
       allowed: isSuperAdmin,
     },
     {
@@ -1748,10 +1739,6 @@ export const SuperadminPanel: React.FC<SuperadminPanelProps> = ({
                 </div>
               </div>
             </div>
-          )}
-
-          {activeTab === 'cpf_providers' && isSuperAdmin && (
-            <CpfProvidersAdminView getIdToken={getIdToken} />
           )}
 
           {activeTab === 'profile' && <AccountProfileView />}

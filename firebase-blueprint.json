@@ -94,6 +94,7 @@
         "phone": { "type": "string", "maxLength": 32 },
         "city": { "type": "string", "maxLength": 80 },
         "state": { "type": "string", "maxLength": 4 },
+        "logoDataUrl": { "type": "string", "maxLength": 200000 },
         "planId": { "type": "string", "enum": ["basico", "profissional"], "maxLength": 32 },
         "status": { "type": "string", "enum": ["trial", "active", "past_due", "blocked", "cancelled"], "maxLength": 24 },
         "trialStartAt": { "type": "string", "format": "date-time" },
@@ -334,6 +335,26 @@
         "createdAt", "updatedAt"
       ]
     },
+    "MovingBudgetExpense": {
+      "title": "MovingBudgetExpense",
+      "description": "Operational expense linked to an approved moving budget for revenue and profit tracking.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "budgetId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "budgetCode": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "category": { "type": "string", "enum": ["ajudantes", "combustivel", "embalagem", "pedagio", "alimentacao", "montagem", "manutencao", "outros"], "maxLength": 32 },
+        "description": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 32 },
+        "paymentMethod": { "type": "string", "enum": ["pix", "dinheiro", "cartao", "transferencia"], "maxLength": 24 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerUid", "budgetId", "budgetCode", "category", "description", "amount", "date", "paymentMethod", "createdAt", "updatedAt"]
+    },
     "Revenue": {
       "title": "Revenue",
       "description": "Realized revenue entry for a tenant.",
@@ -497,6 +518,10 @@
     "/tenants/{tenantId}/movingBudgets/{budgetId}": {
       "schema": { "$ref": "#/entities/MovingBudget" },
       "description": "Tenant-isolated moving quotes (rebuilt flat schema)."
+    },
+    "/tenants/{tenantId}/movingBudgetExpenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/MovingBudgetExpense" },
+      "description": "Tenant-isolated operational expenses linked to approved moving budgets."
     },
     "/tenants/{tenantId}/revenues/{revenueId}": {
       "schema": { "$ref": "#/entities/Revenue" },

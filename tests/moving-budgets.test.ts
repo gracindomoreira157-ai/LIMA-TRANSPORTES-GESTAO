@@ -4,21 +4,35 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   buildFreightPayloadFromMovingBudget,
+  buildMovingBudgetExpenseWritePayload,
   buildMovingBudgetWritePayload,
   calculateMovingBudgetTotals,
+  canManageMovingBudgetExpenses,
   computeMovingBudgetDashboardMetrics,
   createDefaultMovingBudgetForm,
   filterMovingBudgets,
   generateNextMovingBudgetCode,
+  groupMovingBudgetExpensesByBudget,
   parseCurrencyNumber,
+  summarizeMovingBudgetFinancials,
 } from '../src/lib/movingBudgets.ts';
 import {
   buildMovingBudgetWhatsAppUrl,
   generateMovingBudgetPdf,
+  generateQuotePdf,
 } from '../src/lib/pdfAndWhatsApp.ts';
 import {
+  computeFittedLogoRect,
+  extractImageDimensionsFromDataUrl,
+  getCompanyLogoFormat,
+  isValidCompanyLogoDataUrl,
+} from '../src/lib/companyLogo.ts';
+import {
+  MOVING_BUDGET_EXPENSE_CATEGORY_LABELS,
   MOVING_BUDGET_STATUS_LABELS,
   type MovingBudget,
+  type MovingBudgetExpense,
+  type Quote,
   type Tenant,
 } from '../src/types/domain.ts';
 
@@ -243,11 +257,244 @@ test('Firestore Rules e Blueprint: movingQuotes removido e movingBudgets protegi
   assert.match(rules, /function isValidMovingBudget\(data\)/);
   assert.match(rules, /match \/movingBudgets\/\{budgetId\}/);
 
-  const section = rules.slice(rules.indexOf('match /movingBudgets/{budgetId}'));
+  const section = rules.slice(
+    rules.indexOf('match /movingBudgets/{budgetId}'),
+    rules.indexOf('match /movingBudgetExpenses/{expenseId}')
+  );
   assert.match(section, /isValidMovingBudget\(incoming\(\)\)/);
   assert.match(section, /canOperateTenantModule\(tenantId, 'quotes'\)/);
   assert.match(section, /incoming\(\)\.tenantId == tenantId/);
+  assert.match(section, /!incoming\(\)\.diff\(existing\(\)\)\.affectedKeys\(\)\.hasAny\(\['tenantId', 'ownerUid', 'createdAt'\]\)/);
+
+  // Regression guard: keep isValidMovingBudget + update branch safely below Firestore's 1,000-expression ceiling
+  const validatorFn = rules.slice(
+    rules.indexOf('function isValidMovingBudget('),
+    rules.indexOf('function isValidMovingBudgetExpense(')
+  );
+  const countExpr = (code: string) =>
+    (code.match(/'[^']*'|[a-zA-Z_][a-zA-Z0-9_]*|\d+|&&|\|\||==|!=|<=|>=|<|>|\.|\[|\(/g) || []).length;
+  assert.ok(
+    countExpr(validatorFn) + countExpr(section.slice(section.indexOf('allow update:'))) < 750,
+    'isValidMovingBudget + allow update devem ficar bem abaixo do limite de 1.000 expressões do Firestore'
+  );
+
+  // Moving budget expenses rules & blueprint sync (only allowed after approval)
+  const expSection = rules.slice(
+    rules.indexOf('match /movingBudgetExpenses/{expenseId}'),
+    rules.indexOf('match /revenues/{revenueId}')
+  );
+  assert.match(rules, /function isValidMovingBudgetExpense\(data\)/);
+  assert.match(expSection, /isValidMovingBudgetExpense\(incoming\(\)\)/);
+  assert.match(expSection, /\.data\.status in \['approved', 'converted'\]/);
+  assert.match(expSection, /canOperateTenantModule\(tenantId, 'quotes'\)/);
+  assert.ok(blueprint.includes('/tenants/{tenantId}/movingBudgetExpenses/{expenseId}'));
 
   assert.equal(blueprint.includes('movingQuotes'), false);
   assert.ok(blueprint.includes('/tenants/{tenantId}/movingBudgets/{budgetId}'));
+  assert.ok(rules.includes('logoDataUrl'), 'firestore.rules deve validar logoDataUrl no Tenant');
+  assert.ok(blueprint.includes('"logoDataUrl"'), 'firebase-blueprint.json deve declarar logoDataUrl no Tenant');
 });
+
+test('Despesas pós-aprovação em Orçamentos de Mudanças: validação, faturamento, lucro líquido e margem', () => {
+  assert.equal(canManageMovingBudgetExpenses('draft'), false);
+  assert.equal(canManageMovingBudgetExpenses('sent'), false);
+  assert.equal(canManageMovingBudgetExpenses('awaiting_approval'), false);
+  assert.equal(canManageMovingBudgetExpenses('rejected'), false);
+  assert.equal(canManageMovingBudgetExpenses('approved'), true);
+  assert.equal(canManageMovingBudgetExpenses('converted'), true);
+  assert.equal(MOVING_BUDGET_EXPENSE_CATEGORY_LABELS.ajudantes, 'Ajudantes / Chapa');
+
+  const draftBudget = makeSampleBudget({ id: 'b_draft', status: 'draft', totalValue: 2000 });
+  const approvedBudget = makeSampleBudget({ id: 'b_ok', code: 'MUD-2026-010', status: 'approved', totalValue: 3500 });
+  const convertedBudget = makeSampleBudget({ id: 'b_conv', code: 'MUD-2026-011', status: 'converted', totalValue: 1500 });
+
+  // Must block adding expenses before approval
+  assert.throws(
+    () =>
+      buildMovingBudgetExpenseWritePayload({
+        budget: draftBudget,
+        input: {
+          category: 'ajudantes',
+          description: 'Diária ajudantes',
+          amount: '400,00',
+          date: '2026-12-15',
+          paymentMethod: 'pix',
+        },
+      }),
+    /aprove/i
+  );
+
+  // Must validate description and positive amount
+  assert.throws(
+    () =>
+      buildMovingBudgetExpenseWritePayload({
+        budget: approvedBudget,
+        input: {
+          category: 'combustivel',
+          description: 'A',
+          amount: '200',
+          date: '2026-12-15',
+          paymentMethod: 'pix',
+        },
+      }),
+    /descrição/i
+  );
+  assert.throws(
+    () =>
+      buildMovingBudgetExpenseWritePayload({
+        budget: approvedBudget,
+        input: {
+          category: 'combustivel',
+          description: 'Diesel posto',
+          amount: '0',
+          date: '2026-12-15',
+          paymentMethod: 'pix',
+        },
+      }),
+    /valor/i
+  );
+
+  const payload = buildMovingBudgetExpenseWritePayload({
+    budget: approvedBudget,
+    input: {
+      category: 'ajudantes',
+      description: 'Diária 3 ajudantes',
+      amount: '650,50',
+      date: '2026-12-15',
+      paymentMethod: 'pix',
+      notes: 'Pago via Pix ao final',
+    },
+  });
+  assert.equal(payload.budgetId, 'b_ok');
+  assert.equal(payload.budgetCode, 'MUD-2026-010');
+  assert.equal(payload.amount, 650.5);
+  assert.equal(payload.category, 'ajudantes');
+
+  const expenses: MovingBudgetExpense[] = [
+    {
+      id: 'exp_1',
+      tenantId: 'ten_demo',
+      ownerUid: 'uid_owner_1',
+      budgetId: 'b_ok',
+      budgetCode: 'MUD-2026-010',
+      category: 'ajudantes',
+      description: 'Diária 3 ajudantes',
+      amount: 650.5,
+      date: '2026-12-15',
+      paymentMethod: 'pix',
+    },
+    {
+      id: 'exp_2',
+      tenantId: 'ten_demo',
+      ownerUid: 'uid_owner_1',
+      budgetId: 'b_ok',
+      budgetCode: 'MUD-2026-010',
+      category: 'combustivel',
+      description: 'Diesel caminhão',
+      amount: 349.5,
+      date: '2026-12-15',
+      paymentMethod: 'cartao',
+    },
+    {
+      id: 'exp_3',
+      tenantId: 'ten_demo',
+      ownerUid: 'uid_owner_1',
+      budgetId: 'b_conv',
+      budgetCode: 'MUD-2026-011',
+      category: 'embalagem',
+      description: 'Caixas e plástico bolha',
+      amount: 250,
+      date: '2026-12-16',
+      paymentMethod: 'dinheiro',
+    },
+  ];
+
+  const grouped = groupMovingBudgetExpensesByBudget(expenses);
+  assert.equal(grouped.get('b_ok')?.length, 2);
+  assert.equal(grouped.get('b_conv')?.length, 1);
+
+  const summaryOk = summarizeMovingBudgetFinancials(approvedBudget, grouped.get('b_ok') || []);
+  assert.equal(summaryOk.revenue, 3500);
+  assert.equal(summaryOk.totalExpenses, 1000);
+  assert.equal(summaryOk.netProfit, 2500);
+  assert.equal(summaryOk.marginPercent, 71.4);
+
+  const metrics = computeMovingBudgetDashboardMetrics([draftBudget, approvedBudget, convertedBudget], expenses);
+  assert.equal(metrics.approvedRevenue, 5000);
+  assert.equal(metrics.approvedExpenses, 1250);
+  assert.equal(metrics.approvedNetProfit, 3750);
+  assert.equal(metrics.averageMarginPercent, 75);
+  assert.equal(metrics.expensesCount, 3);
+});
+
+test('Logo da Empresa nos Orçamentos: validação segura, proporção e geração de PDF com logo', () => {
+  // Valid 1x1 PNG (standard transparent/colored pixel)
+  const samplePng =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  assert.equal(isValidCompanyLogoDataUrl(''), true);
+  assert.equal(isValidCompanyLogoDataUrl(samplePng), true);
+  assert.equal(getCompanyLogoFormat(samplePng), 'PNG');
+
+  // Security: reject SVG/HTML/JS and oversized payloads
+  assert.equal(
+    isValidCompanyLogoDataUrl('data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+'),
+    false
+  );
+  assert.equal(isValidCompanyLogoDataUrl('javascript:alert(1)'), false);
+  assert.equal(isValidCompanyLogoDataUrl('https://evil.example/logo.png'), false);
+  assert.equal(
+    isValidCompanyLogoDataUrl(`data:image/png;base64,${'A'.repeat(200_005)}`),
+    false
+  );
+
+  // Dimension parser & aspect ratio fitting
+  const dims = extractImageDimensionsFromDataUrl(samplePng);
+  assert.deepEqual(dims, { width: 1, height: 1 });
+  const fittedWide = computeFittedLogoRect({ width: 400, height: 100 }, 24, 18);
+  assert.equal(fittedWide.width, 24);
+  assert.equal(fittedWide.height, 6);
+  const fittedTall = computeFittedLogoRect({ width: 100, height: 300 }, 24, 18);
+  assert.equal(fittedTall.height, 18);
+  assert.equal(fittedTall.width, 6);
+
+  // Moving budget PDF with custom logo
+  const tenantWithLogo: Tenant = { ...makeTenant(), logoDataUrl: samplePng };
+  const budget = makeSampleBudget();
+  const pdfWithLogo = generateMovingBudgetPdf(budget, tenantWithLogo, { save: false });
+  const movingBytes = pdfWithLogo.output('arraybuffer');
+  assert.equal(
+    new TextDecoder('ascii').decode(new Uint8Array(movingBytes).slice(0, 5)),
+    '%PDF-'
+  );
+  assert.ok(movingBytes.byteLength > 1500);
+
+  // Freight quote PDF with custom logo
+  const quote: Quote = {
+    id: 'q_1',
+    tenantId: 'ten_demo',
+    ownerUid: 'uid_owner_1',
+    code: 'ORC-2026-001',
+    clientName: 'Transportadora Cliente',
+    clientPhone: '(11) 99999-0000',
+    origin: 'São Paulo - SP',
+    destination: 'Curitiba - PR',
+    distanceKm: 410,
+    cargoDescription: 'Carga paletizada',
+    weightKg: 3500,
+    estimatedCost: 2200,
+    freightPrice: 3800,
+    paymentMethod: 'pix',
+    validUntil: '2026-12-30',
+    status: 'sent',
+    notes: 'Entrega em horário comercial.',
+  };
+  const quotePdf = generateQuotePdf(quote, tenantWithLogo, { save: false });
+  const quoteBytes = quotePdf.output('arraybuffer');
+  assert.equal(
+    new TextDecoder('ascii').decode(new Uint8Array(quoteBytes).slice(0, 5)),
+    '%PDF-'
+  );
+  assert.ok(quoteBytes.byteLength > 1500);
+});
+

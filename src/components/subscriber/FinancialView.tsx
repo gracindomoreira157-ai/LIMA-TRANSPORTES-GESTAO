@@ -80,10 +80,18 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
     setModalOpen(true);
   };
 
+  const clampMoney = (raw: string | number): number => {
+    const n = typeof raw === 'number' ? raw : Number(String(raw ?? '').replace(',', '.'));
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(100000000, Math.round(n * 100) / 100);
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const num = Number(amount);
-    if (!Number.isFinite(num) || num <= 0 || description.trim().length < 2) return;
+    const num = clampMoney(amount);
+    const cleanDesc = description.trim().slice(0, 160);
+    const cleanDate = (date || todayISO()).trim().slice(0, 32);
+    if (num <= 0 || cleanDesc.length < 2 || !ownerUid.trim()) return;
     setSaving(true);
 
     try {
@@ -91,13 +99,13 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
         const colPath = `tenants/${tenantId}/revenues`;
         await addDoc(collection(db, colPath), {
           tenantId,
-          ownerUid,
-          description: description.trim().slice(0, 160),
-          clientId,
+          ownerUid: ownerUid.trim(),
+          description: cleanDesc,
+          clientId: clientId.trim().slice(0, 128),
           clientName: clientName.trim().slice(0, 120),
           freightId: '',
           amount: num,
-          date,
+          date: cleanDate,
           paymentMethod,
           category: revCategory,
           notes: notes.trim().slice(0, 400),
@@ -108,11 +116,11 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
         const colPath = `tenants/${tenantId}/generalExpenses`;
         await addDoc(collection(db, colPath), {
           tenantId,
-          ownerUid,
-          description: description.trim().slice(0, 160),
+          ownerUid: ownerUid.trim(),
+          description: cleanDesc,
           category: expCategory,
           amount: num,
-          date,
+          date: cleanDate,
           paymentMethod,
           status: expStatus,
           notes: notes.trim().slice(0, 400),
@@ -123,14 +131,14 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
         const colPath = `tenants/${tenantId}/receivables`;
         await addDoc(collection(db, colPath), {
           tenantId,
-          ownerUid,
-          description: description.trim().slice(0, 160),
-          clientId,
+          ownerUid: ownerUid.trim(),
+          description: cleanDesc,
+          clientId: clientId.trim().slice(0, 128),
           clientName: (clientName.trim() || 'Cliente Avulso').slice(0, 120),
           freightId: '',
           freightCode: '',
           amount: num,
-          dueDate: date,
+          dueDate: cleanDate,
           paidDate: recStatus === 'paid' ? todayISO() : '',
           paymentMethod,
           status: recStatus,
@@ -148,7 +156,10 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
   };
 
   const handleConfirmSettle = async () => {
-    if (!settlingRec) return;
+    if (!settlingRec || !ownerUid.trim()) return;
+    const safeAmount = clampMoney(settlingRec.amount);
+    if (safeAmount <= 0) return;
+
     setSaving(true);
     const batch = writeBatch(db);
     const recRef = doc(db, `tenants/${tenantId}/receivables`, settlingRec.id);
@@ -162,14 +173,16 @@ export const FinancialView: React.FC<FinancialViewProps> = ({
       updatedAt: serverTimestamp(),
     });
 
+    const settleDesc = `Recebimento: ${(settlingRec.description || 'Conta').trim()}`.slice(0, 160);
+
     batch.set(revRef, {
       tenantId,
-      ownerUid,
-      description: `Recebimento: ${settlingRec.description}`,
-      clientId: settlingRec.clientId || '',
-      clientName: settlingRec.clientName,
-      freightId: settlingRec.freightId || '',
-      amount: settlingRec.amount,
+      ownerUid: ownerUid.trim(),
+      description: settleDesc,
+      clientId: (settlingRec.clientId || '').trim().slice(0, 128),
+      clientName: (settlingRec.clientName || '').trim().slice(0, 120),
+      freightId: (settlingRec.freightId || '').trim().slice(0, 128),
+      amount: safeAmount,
       date: today,
       paymentMethod: settleMethod,
       category: settlingRec.freightId ? 'frete' : 'outros',

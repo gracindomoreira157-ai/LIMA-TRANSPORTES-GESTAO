@@ -13,54 +13,10 @@ import { getFirestore, Timestamp } from 'firebase-admin/firestore';
 import { formatCepMask, normalizeCepDigits, type CepLookupResult } from './src/lib/cep';
 import {
   formatCnpjMask,
-  formatCpfMask,
   isValidCnpj,
   normalizeCnpjDigits,
-  normalizeCpfDigits,
   type CnpjLookupResult,
 } from './src/lib/brDocuments';
-import {
-  isSafeHttpsEndpoint,
-  lookupAuthorizedCpf,
-  maskCpfForLogs,
-  normalizeBrazilianDate,
-  parseCpfProviderResponse,
-  resolveCpfApiConfig,
-} from './server/cpfApiClient';
-import { CryptoService, maskBaseUrl } from './server/cryptoService';
-import {
-  ALLOWED_INTERNAL_CPF_FIELDS,
-  CpfInvalidoError,
-  CpfProvedorIndisponivelError,
-  CpfProviderService,
-  CpfRespostaInvalidaError,
-  EncryptedFileCpfProviderStore,
-  InMemoryCpfProviderStore,
-  buildRequestBody,
-  getByPath,
-  toPublicProviderDto,
-} from './server/cpfProviderEngine';
-
-export {
-  ALLOWED_INTERNAL_CPF_FIELDS,
-  CpfInvalidoError,
-  CpfProvedorIndisponivelError,
-  CpfProviderService,
-  CpfRespostaInvalidaError,
-  CryptoService,
-  EncryptedFileCpfProviderStore,
-  InMemoryCpfProviderStore,
-  buildRequestBody,
-  getByPath,
-  isSafeHttpsEndpoint,
-  lookupAuthorizedCpf,
-  maskBaseUrl,
-  maskCpfForLogs,
-  normalizeBrazilianDate,
-  parseCpfProviderResponse,
-  resolveCpfApiConfig,
-  toPublicProviderDto,
-};
 
 export const SUPERADMIN_EMAIL =
   (process.env.SUPERADMIN_EMAIL || 'gracindomoreira157@gmail.com').trim().toLowerCase();
@@ -69,7 +25,6 @@ export const SUPERADMIN_EMAILS: string[] = Array.from(
   new Set(
     [
       SUPERADMIN_EMAIL,
-      'vivendodemotos@gmail.com',
       ...(process.env.SUPERADMIN_EMAILS || '').split(','),
     ]
       .map((e) => e.trim().toLowerCase())
@@ -733,7 +688,6 @@ function createSlidingWindowRateLimiter(maxRequests: number, windowMs: number) {
 }
 
 export interface CreateApiAppOptions {
-  cpfProviderService?: CpfProviderService;
   authMiddleware?: (req: AuthenticatedRequest, res: Response, next: NextFunction) => void | Promise<void>;
   superAdminMiddleware?: (req: AuthenticatedRequest, res: Response, next: NextFunction) => void;
   fetchImpl?: typeof fetch;
@@ -747,23 +701,13 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
   const authGuard = options?.authMiddleware ?? verifyFirebaseUser;
   const superAdminGuard = options?.superAdminMiddleware ?? requireSuperAdmin;
   const httpFetch = options?.fetchImpl ?? fetch;
-  const cpfProviderService =
-    options?.cpfProviderService ??
-    new CpfProviderService(new EncryptedFileCpfProviderStore(), new CryptoService());
 
-  app.get('/api/health', async (_req, res) => {
-    const hasDbProvider = await cpfProviderService.hasActiveProvider();
+  app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       infinitePayConfigured: Boolean((process.env.INFINITEPAY_API_KEY || '').trim()),
       infinitePayHandleConfigured: Boolean((process.env.INFINITEPAY_HANDLE || '').trim()),
       webhookTokenConfigured: Boolean((process.env.INFINITEPAY_WEBHOOK_TOKEN || '').trim()),
-      cpfConsultationConfigured: Boolean(
-        hasDbProvider ||
-          process.env.CPF_CLOUD_FUNCTION_URL ||
-          process.env.CPF_API_BASE_URL ||
-          process.env.CPF_API_URL
-      ),
       superadminConfigured: Boolean(SUPERADMIN_EMAIL),
     });
   });
@@ -788,88 +732,6 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
     }
     res.setHeader('Cache-Control', 'no-store');
     res.status(result.status).json({ error: result.error || 'CNPJ não encontrado.' });
-  });
-
-  // CPF check-digit validation + configurable admin provider engine (or env fallback), LGPD compliant
-  app.post('/api/cpf/lookup', lookupRateLimit, authGuard, async (req: AuthenticatedRequest, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const body = req.body as {
-      cpf?: unknown;
-      birthDate?: unknown;
-      lgpdConsent?: unknown;
-      finalidade?: unknown;
-    };
-
-    const rawCpf = typeof body.cpf === 'string' ? body.cpf : '';
-    const lgpdConsent = body.lgpdConsent === true;
-    const finalidade =
-      typeof body.finalidade === 'string' && body.finalidade.trim()
-        ? body.finalidade.trim().slice(0, 120)
-        : 'cadastro_cliente';
-
-    if (!lgpdConsent) {
-      res.status(400).json({
-        error: 'Autorização do titular (LGPD) obrigatória para validar ou consultar CPF.',
-      });
-      return;
-    }
-
-    // Prefer active configurable provider from Admin Panel
-    if (await cpfProviderService.hasActiveProvider()) {
-      try {
-        const consultation = await cpfProviderService.consultar(rawCpf, finalidade);
-        if (!consultation.found || consultation.status === 404) {
-          res.status(404).json({ error: 'CPF não localizado na base do provedor ativo.' });
-          return;
-        }
-        const digits = normalizeCpfDigits(rawCpf);
-        const d = consultation.dados;
-        res.status(200).json({
-          valid: true,
-          configured: true,
-          authorizedConsultationAvailable: true,
-          cpf: formatCpfMask(digits),
-          name: d.nome,
-          birthDate: d.dataNascimento,
-          phone: d.telefone,
-          email: d.email,
-          cep: d.cep,
-          street: d.logradouro,
-          number: d.numero,
-          neighborhood: d.bairro,
-          city: d.cidade,
-          state: d.uf,
-          message: d.nome
-            ? `CPF validado e dados permitidos preenchidos via provedor ativo (${consultation.providerNome}).`
-            : `CPF validado via provedor ativo (${consultation.providerNome}).`,
-        });
-        return;
-      } catch (err) {
-        if (err instanceof CpfInvalidoError) {
-          res.status(err.statusCode).json({ error: err.message, code: err.code });
-          return;
-        }
-        if (err instanceof CpfProvedorIndisponivelError || err instanceof CpfRespostaInvalidaError) {
-          res.status(err.statusCode).json({ error: err.message, code: err.code });
-          return;
-        }
-        res.status(502).json({ error: 'Falha ao consultar o provedor de CPF ativo.' });
-        return;
-      }
-    }
-
-    const result = await lookupAuthorizedCpf({
-      cpf: rawCpf,
-      birthDate: typeof body.birthDate === 'string' ? body.birthDate : undefined,
-      lgpdConsent,
-      requestedByUid: req.user?.uid,
-    });
-
-    if (result.status === 200 && result.data) {
-      res.json(result.data);
-      return;
-    }
-    res.status(result.status).json({ error: result.error || 'Erro ao validar CPF.' });
   });
 
   // Authoritative server-side check of whether the authenticated user matches configured SUPERADMIN_EMAILS
@@ -1403,159 +1265,6 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
       webhookTokenConfigured: Boolean((process.env.INFINITEPAY_WEBHOOK_TOKEN || '').trim()),
       events: recentWebhookLogs,
     });
-  });
-
-  // --- Superadmin Configurable CPF Providers (AES-256-GCM encrypted, masked GET, POST-only) ---
-  app.get('/api/admin/providers', authGuard, superAdminGuard, async (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const providers = await cpfProviderService.listProviders();
-    const auditLogs = await cpfProviderService.listAuditLogs(30);
-    res.json({
-      providers,
-      auditLogs,
-      allowedFields: ALLOWED_INTERNAL_CPF_FIELDS,
-      masterKeyConfigured: cpfProviderService.crypto.isMasterKeyConfigured,
-      saltConfigured: cpfProviderService.crypto.isSaltConfigured,
-    });
-  });
-
-  app.get('/api/admin/providers/audit-logs', authGuard, superAdminGuard, async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const rawLimit = Number(req.query.limit);
-    const limit = Number.isFinite(rawLimit) ? rawLimit : 50;
-    const auditLogs = await cpfProviderService.listAuditLogs(limit);
-    res.json({ auditLogs });
-  });
-
-  app.post('/api/admin/providers', authGuard, superAdminGuard, async (req: AuthenticatedRequest, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    try {
-      const body = req.body as Record<string, unknown>;
-      const created = await cpfProviderService.createProvider(
-        {
-          nome: typeof body.nome === 'string' ? body.nome : '',
-          baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : '',
-          metodo: typeof body.metodo === 'string' ? body.metodo : 'POST',
-          authTipo: (typeof body.authTipo === 'string' ? body.authTipo : 'bearer') as
-            | 'bearer'
-            | 'apikey'
-            | 'mtls'
-            | 'basic',
-          authSegredo: typeof body.authSegredo === 'string' ? body.authSegredo : undefined,
-          pathTemplate: typeof body.pathTemplate === 'string' ? body.pathTemplate : '/consulta',
-          requestTemplate:
-            body.requestTemplate && typeof body.requestTemplate === 'object'
-              ? (body.requestTemplate as Record<string, unknown>)
-              : undefined,
-          responsePath: typeof body.responsePath === 'string' ? body.responsePath : '',
-          fieldMap:
-            body.fieldMap && typeof body.fieldMap === 'object'
-              ? (body.fieldMap as Record<string, string>)
-              : {},
-          camposPermitidos: Array.isArray(body.camposPermitidos)
-            ? body.camposPermitidos.filter((v): v is string => typeof v === 'string')
-            : [],
-          ativo: body.ativo === true,
-        },
-        req.user?.email || req.user?.uid || 'superadmin'
-      );
-      res.status(201).json({ provider: created });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Dados inválidos para cadastrar provedor.',
-      });
-    }
-  });
-
-  app.patch('/api/admin/providers/:id', authGuard, superAdminGuard, async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const id = req.params.id || '';
-    if (!isValidId(id)) {
-      res.status(400).json({ error: 'ID de provedor inválido.' });
-      return;
-    }
-    try {
-      const body = req.body as Record<string, unknown>;
-      if (typeof body.metodo === 'string' && body.metodo.toUpperCase() !== 'POST') {
-        res.status(400).json({ error: 'Método fixo em POST por conformidade LGPD (nunca GET).' });
-        return;
-      }
-      const updated = await cpfProviderService.updateProvider(id, {
-        nome: typeof body.nome === 'string' ? body.nome : undefined,
-        baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
-        authTipo:
-          typeof body.authTipo === 'string'
-            ? (body.authTipo as 'bearer' | 'apikey' | 'mtls' | 'basic')
-            : undefined,
-        authSegredo: typeof body.authSegredo === 'string' ? body.authSegredo : undefined,
-        pathTemplate: typeof body.pathTemplate === 'string' ? body.pathTemplate : undefined,
-        requestTemplate:
-          body.requestTemplate && typeof body.requestTemplate === 'object'
-            ? (body.requestTemplate as Record<string, unknown>)
-            : undefined,
-        responsePath: typeof body.responsePath === 'string' ? body.responsePath : undefined,
-        fieldMap:
-          body.fieldMap && typeof body.fieldMap === 'object'
-            ? (body.fieldMap as Record<string, string>)
-            : undefined,
-        camposPermitidos: Array.isArray(body.camposPermitidos)
-          ? body.camposPermitidos.filter((v): v is string => typeof v === 'string')
-          : undefined,
-        ativo: typeof body.ativo === 'boolean' ? body.ativo : undefined,
-      });
-      if (!updated) {
-        res.status(404).json({ error: 'Provedor não encontrado.' });
-        return;
-      }
-      res.json({ provider: updated });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Dados inválidos ao atualizar provedor.',
-      });
-    }
-  });
-
-  app.patch('/api/admin/providers/:id/ativar', authGuard, superAdminGuard, async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const id = req.params.id || '';
-    if (!isValidId(id)) {
-      res.status(400).json({ error: 'ID de provedor inválido.' });
-      return;
-    }
-    const body = req.body as { ativo?: unknown };
-    const ativo = typeof body.ativo === 'boolean' ? body.ativo : true;
-    const updated = await cpfProviderService.setProviderActive(id, ativo);
-    if (!updated) {
-      res.status(404).json({ error: 'Provedor não encontrado.' });
-      return;
-    }
-    res.json({ provider: updated });
-  });
-
-  app.post('/api/admin/providers/:id/testar', authGuard, superAdminGuard, async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const id = req.params.id || '';
-    if (!isValidId(id)) {
-      res.status(400).json({ ok: false, motivo: 'ID de provedor inválido.' });
-      return;
-    }
-    const result = await cpfProviderService.testarProvider(id);
-    res.status(200).json(result);
-  });
-
-  app.delete('/api/admin/providers/:id', authGuard, superAdminGuard, async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const id = req.params.id || '';
-    if (!isValidId(id)) {
-      res.status(400).json({ error: 'ID de provedor inválido.' });
-      return;
-    }
-    const deleted = await cpfProviderService.deleteProvider(id);
-    if (!deleted) {
-      res.status(404).json({ error: 'Provedor não encontrado.' });
-      return;
-    }
-    res.json({ ok: true });
   });
 
   return app;

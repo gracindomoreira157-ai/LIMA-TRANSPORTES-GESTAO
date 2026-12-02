@@ -28,24 +28,6 @@ export interface CnpjLookupResult {
   provider?: 'brasilapi';
 }
 
-export interface CpfLookupResult {
-  valid: boolean;
-  configured: boolean;
-  authorizedConsultationAvailable: boolean;
-  cpf: string;
-  name?: string;
-  birthDate?: string;
-  phone?: string;
-  email?: string;
-  cep?: string;
-  street?: string;
-  number?: string;
-  neighborhood?: string;
-  city?: string;
-  state?: string;
-  message: string;
-}
-
 export function normalizeCpfDigits(raw?: string): string {
   return (raw || '').replace(/\D/g, '').slice(0, 11);
 }
@@ -237,65 +219,5 @@ export async function lookupCnpjData(
     secondaryCnaes: Array.isArray(payload.secondaryCnaes) ? payload.secondaryCnaes : [],
     partners: Array.isArray(payload.partners) ? payload.partners : [],
     provider: payload.provider || 'brasilapi',
-  };
-}
-
-export async function lookupCpfData(params: {
-  cpf: string;
-  birthDate?: string;
-  lgpdConsent: boolean;
-  idToken: string;
-  signal?: AbortSignal;
-}): Promise<CpfLookupResult> {
-  const digits = normalizeCpfDigits(params.cpf);
-  if (!isValidCpf(digits)) {
-    throw new Error('CPF inválido. Os dígitos verificadores não conferem.');
-  }
-  if (!params.lgpdConsent) {
-    throw new Error('É necessário confirmar a autorização do titular (LGPD) antes de consultar o CPF.');
-  }
-
-  const response = await fetch('/api/cpf/lookup', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      Authorization: `Bearer ${params.idToken}`,
-    },
-    body: JSON.stringify({
-      cpf: digits,
-      birthDate: (params.birthDate || '').trim(),
-      lgpdConsent: true,
-    }),
-    signal: params.signal,
-  });
-
-  let payload: (Partial<CpfLookupResult> & { error?: string }) | null = null;
-  try {
-    payload = (await response.json()) as Partial<CpfLookupResult> & { error?: string };
-  } catch {
-    payload = null;
-  }
-
-  if (!response.ok || !payload) {
-    throw new Error(payload?.error || 'Falha ao validar ou consultar CPF.');
-  }
-
-  return {
-    valid: Boolean(payload.valid),
-    configured: Boolean(payload.configured),
-    authorizedConsultationAvailable: Boolean(payload.authorizedConsultationAvailable),
-    cpf: payload.cpf || formatCpfMask(digits),
-    name: payload.name,
-    birthDate: payload.birthDate,
-    phone: payload.phone,
-    email: payload.email,
-    cep: payload.cep,
-    street: payload.street,
-    number: payload.number,
-    neighborhood: payload.neighborhood,
-    city: payload.city,
-    state: payload.state,
-    message: payload.message || 'CPF válido.',
   };
 }

@@ -7,16 +7,11 @@ import {
   buildInfinitePayOrderNsu,
   computeServerTrialDates,
   createApiApp,
-  isSafeHttpsEndpoint,
-  lookupAuthorizedCpf,
+  isServerSuperAdminEmail,
   lookupCepAddress,
   lookupCnpjData,
   mapInfinitePayStatusToTenantStatus,
-  maskCpfForLogs,
-  normalizeBrazilianDate,
-  parseCpfProviderResponse,
   parseInfinitePayOrderNsu,
-  resolveCpfApiConfig,
   verifyInfinitePayPaymentServerSide,
   verifyInfinitePayWebhookToken,
 } from '../server.ts';
@@ -275,13 +270,16 @@ test('Backend API: rotas protegidas bloqueiam acesso anônimo, webhooks inválid
     const badCnpjRes = await fetch(`${base}/api/cnpj/123456`);
     assert.equal(badCnpjRes.status, 400);
 
-    // CPF API: bloqueia chamada sem autenticação (401)
-    const unauthCpfRes = await fetch(`${base}/api/cpf/lookup`, {
+    // Rotas antigas de API CPF removidas do sistema (404)
+    const removedCpfRes = await fetch(`${base}/api/cpf/lookup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cpf: '52998224725', lgpdConsent: true }),
+      body: JSON.stringify({ cpf: '52998224725' }),
     });
-    assert.equal(unauthCpfRes.status, 401);
+    assert.equal(removedCpfRes.status, 404);
+
+    const removedProvidersRes = await fetch(`${base}/api/admin/providers`);
+    assert.equal(removedProvidersRes.status, 404);
 
     // Server trial computation check
     const trial = computeServerTrialDates(1_700_000_000_000);
@@ -558,311 +556,20 @@ test('API Consulta de CNPJ (BrasilAPI v1): User-Agent, mapeamento completo, alfa
   assert.equal(down.status, 502);
 });
 
-test('API Consulta de CPF (LGPD + Cloud Function/Backend): validação, consentimento, SSRF e dados autorizados', async () => {
-  // 1. Rejeita CPF inválido
-  const invalid = await lookupAuthorizedCpf({
-    cpf: '11111111111',
-    lgpdConsent: true,
-  });
-  assert.equal(invalid.status, 400);
+test('Segurança: Super Admin restrito exclusivamente a gracindomoreira157@gmail.com', () => {
+  assert.equal(isServerSuperAdminEmail('gracindomoreira157@gmail.com'), true);
+  assert.equal(isServerSuperAdminEmail('GRACINDOMOREIRA157@GMAIL.COM'), true);
+  assert.equal(isServerSuperAdminEmail('vivendodemotos@gmail.com'), false);
+  assert.equal(isServerSuperAdminEmail('outro@gmail.com'), false);
 
-  // 2. Exige consentimento LGPD
-  const noConsent = await lookupAuthorizedCpf({
-    cpf: '52998224725',
-    lgpdConsent: false,
-  });
-  assert.equal(noConsent.status, 400);
+  const rules = readProjectFile('firestore.rules');
+  const firebaseClient = readProjectFile('src/lib/firebase.ts');
+  const serverSource = readProjectFile('server.ts');
 
-  // 3. Sem API configurada: valida matematicamente sem inventar nome ou nascimento
-  const unconfigured = await lookupAuthorizedCpf(
-    { cpf: '52998224725', lgpdConsent: true },
-    fetch,
-    { cloudFunctionUrl: '', apiUrl: '' }
-  );
-  assert.equal(unconfigured.status, 200);
-  assert.equal(unconfigured.data?.valid, true);
-  assert.equal(unconfigured.data?.configured, false);
-  assert.equal(unconfigured.data?.name, undefined);
-  assert.equal(unconfigured.data?.birthDate, undefined);
-
-  // 4. Proteção SSRF contra URLs internas / não HTTPS
-  assert.equal(isSafeHttpsEndpoint('http://api.exemplo.com/cpf'), false);
-  assert.equal(isSafeHttpsEndpoint('https://127.0.0.1/cpf'), false);
-  assert.equal(isSafeHttpsEndpoint('https://169.254.169.254/latest'), false);
-  assert.equal(isSafeHttpsEndpoint('https://us-east1-meuprojeto.cloudfunctions.net/consultarCpf'), true);
-
-  // 5. Quando configurado com Cloud Function HTTPS segura, envia Bearer token no servidor e retorna nome/nascimento
-  let capturedAuth = '';
-  const authorized = await lookupAuthorizedCpf(
-    {
-      cpf: '52998224725',
-      birthDate: '1990-05-12',
-      lgpdConsent: true,
-      requestedByUid: 'uid_test',
-    },
-    async (_input, init) => {
-      const headers = init?.headers as Record<string, string>;
-      capturedAuth = headers.Authorization || '';
-      return new Response(
-        JSON.stringify({ name: 'MARIA OLIVEIRA SANTOS', birthDate: '1990-05-12' }),
-        { status: 200 }
-      );
-    },
-    {
-      cloudFunctionUrl: 'https://us-east1-meuprojeto.cloudfunctions.net/consultarCpf',
-      cloudFunctionSecret: 'segredo_cf_servidor',
-    }
-  );
-  assert.equal(capturedAuth, 'Bearer segredo_cf_servidor');
-  assert.equal(authorized.status, 200);
-  assert.equal(authorized.data?.configured, true);
-  assert.equal(authorized.data?.authorizedConsultationAvailable, true);
-  assert.equal(authorized.data?.name, 'MARIA OLIVEIRA SANTOS');
-  assert.equal(authorized.data?.birthDate, '1990-05-12');
+  assert.equal(rules.includes('vivendodemotos@gmail.com'), false);
+  assert.equal(firebaseClient.includes('vivendodemotos@gmail.com'), false);
+  assert.equal(serverSource.includes('vivendodemotos@gmail.com'), false);
+  assert.match(rules, /request\.auth\.token\.email == 'gracindomoreira157@gmail\.com'/);
 });
 
-test('API Consulta de CPF: validação prévia sem chamar rede, Bearer/X-API-Key em headers e contrato dados/parentes com minimização LGPD', async () => {
-  // 1. Entrada inválida (pontuação, tamanho errado, DV inválido) rejeitada sem chamar fetch
-  let fetchCalls = 0;
-  const countingFetch: typeof fetch = async () => {
-    fetchCalls += 1;
-    return new Response('{}', { status: 200 });
-  };
-
-  for (const badCpf of ['123.456.789', '111.111.111-11', '529.982.247-20', 'abc']) {
-    const res = await lookupAuthorizedCpf(
-      { cpf: badCpf, lgpdConsent: true },
-      countingFetch,
-      { baseUrl: 'https://api.provedor-autorizado.com.br', route: '/consulta', apiToken: 'tok_sec' }
-    );
-    assert.equal(res.status, 400);
-  }
-  assert.equal(fetchCalls, 0, 'CPF inválido não deve disparar requisição HTTP');
-
-  // 2. Normalização de datas brasileiras e rejeição de placeholders / datas inexistentes
-  assert.equal(normalizeBrazilianDate('15/03/1992'), '1992-03-15');
-  assert.equal(normalizeBrazilianDate('1992-03-15'), '1992-03-15');
-  assert.equal(normalizeBrazilianDate('00/00/0000'), undefined);
-  assert.equal(normalizeBrazilianDate('31/02/1990'), undefined);
-  assert.equal(normalizeBrazilianDate(''), undefined);
-
-  // 3. Configuração flexível via CPF_API_BASE_URL + CPF_API_ROUTE + Bearer vs X-API-Key
-  const bearerCfg = resolveCpfApiConfig({
-    cloudFunctionUrl: '',
-    baseUrl: 'https://api.provedor-autorizado.com.br/',
-    route: 'v1/consulta',
-    method: 'POST',
-    authType: 'bearer',
-    apiToken: 'token_bearer_123',
-  });
-  assert.deepEqual(bearerCfg, {
-    endpointUrl: 'https://api.provedor-autorizado.com.br/v1/consulta',
-    method: 'POST',
-    authType: 'bearer',
-    credential: 'token_bearer_123',
-  });
-
-  const apiKeyCfg = resolveCpfApiConfig({
-    cloudFunctionUrl: '',
-    baseUrl: 'https://api.provedor-autorizado.com.br',
-    route: '/consulta',
-    method: 'GET',
-    authType: 'api_key',
-    apiKey: 'chave_api_456',
-  });
-  assert.deepEqual(apiKeyCfg, {
-    endpointUrl: 'https://api.provedor-autorizado.com.br/consulta',
-    method: 'GET',
-    authType: 'api_key',
-    credential: 'chave_api_456',
-  });
-
-  // 4. Contrato { dados: [...], parentes: [...], status: 200 } com GET + X-API-Key em header (nunca na query)
-  let capturedUrl = '';
-  let capturedHeaders: Record<string, string> = {};
-  const contractPayload = {
-    dados: [
-      {
-        CPF: '52998224725',
-        NASC: '15/03/1992',
-        NOME: 'NOME EXEMPLO',
-        NOME_MAE: 'NOME DA MAE EXEMPLO',
-        NOME_PAI: '',
-        ORGAO_EMISSOR: 'SSP',
-        RENDA: '3500,00',
-        RG: '123456789',
-        SEXO: 'MASCULINO',
-        SO: 'False',
-        TITULO_ELEITOR: '000000000000',
-        UF_EMISSAO: 'SP',
-      },
-    ],
-    parentes: [
-      { CPF_VINCULO: null, NOME_VINCULO: 'NOME EXEMPLO', VINCULO: 'MAE' },
-      { CPF_VINCULO: 0, NOME_VINCULO: 'NOME EXEMPLO', VINCULO: 'CONJUGE' },
-      { CPF_VINCULO: 'BAIXISSIMO RISCO', NOME_VINCULO: '949', VINCULO: 'BAIXISSIMO RISCO' },
-    ],
-    status: 200,
-  };
-
-  const parsedDirect = parseCpfProviderResponse(contractPayload);
-  assert.equal(parsedDirect.name, 'NOME EXEMPLO');
-  assert.equal(parsedDirect.birthDate, '1992-03-15');
-  assert.equal(parsedDirect.hasRecord, true);
-
-  const apiKeyRes = await lookupAuthorizedCpf(
-    { cpf: '529.982.247-25', lgpdConsent: true },
-    async (input, init) => {
-      capturedUrl = String(input);
-      capturedHeaders = (init?.headers as Record<string, string>) || {};
-      return new Response(JSON.stringify(contractPayload), { status: 200 });
-    },
-    {
-      cloudFunctionUrl: '',
-      baseUrl: 'https://api.provedor-autorizado.com.br',
-      route: '/consulta',
-      method: 'GET',
-      authType: 'api_key',
-      apiKey: 'chave_secreta_servidor',
-    }
-  );
-
-  assert.equal(apiKeyRes.status, 200);
-  assert.equal(capturedHeaders['X-API-Key'], 'chave_secreta_servidor');
-  assert.equal(capturedHeaders.Authorization, undefined);
-  assert.equal(capturedUrl.includes('chave_secreta_servidor'), false, 'Credencial não pode ir na query string');
-  assert.equal(capturedUrl, 'https://api.provedor-autorizado.com.br/consulta?cpf=52998224725');
-
-  // Verifica minimização LGPD: apenas campos essenciais retornados, sem RG/RENDA/TITULO_ELEITOR/parentes/NOME_MAE
-  assert.equal(apiKeyRes.data?.cpf, '529.982.247-25');
-  assert.equal(apiKeyRes.data?.name, 'NOME EXEMPLO');
-  assert.equal(apiKeyRes.data?.birthDate, '1992-03-15');
-  const serialized = JSON.stringify(apiKeyRes.data);
-  for (const forbidden of ['RG', 'RENDA', 'TITULO_ELEITOR', 'NOME_MAE', 'NOME_PAI', 'parentes', '123456789', '3500,00']) {
-    assert.equal(serialized.includes(forbidden), false, `Dado sensível não essencial não deve vazar: ${forbidden}`);
-  }
-
-  // Placeholder "00/00/0000" resulta em birthDate undefined
-  const placeholderParsed = parseCpfProviderResponse({
-    dados: [{ CPF: '52998224725', NASC: '00/00/0000', NOME: 'NOME EXEMPLO' }],
-    status: 200,
-  });
-  assert.equal(placeholderParsed.name, 'NOME EXEMPLO');
-  assert.equal(placeholderParsed.birthDate, undefined);
-});
-
-test('API Consulta de CPF: retry com backoff exponencial em 5xx/rede/timeout, sem retry em 4xx e logs mascarados', async () => {
-  assert.equal(maskCpfForLogs('52998224725'), '***.***.***-**');
-
-  const cfg = {
-    cloudFunctionUrl: '',
-    baseUrl: 'https://api.provedor-autorizado.com.br',
-    route: '/consulta',
-    method: 'POST',
-    authType: 'bearer',
-    apiToken: 'token_retry_test',
-  };
-
-  // 1. Retry em 503 até 2 vezes (3 tentativas totais) com backoff exponencial [10, 20] e sucesso na 3ª
-  let attempts503 = 0;
-  const delays503: number[] = [];
-  const logs503: string[] = [];
-
-  const recovered = await lookupAuthorizedCpf(
-    { cpf: '529.982.247-25', lgpdConsent: true },
-    async () => {
-      attempts503 += 1;
-      if (attempts503 < 3) {
-        return new Response(JSON.stringify({ error: 'temporary' }), { status: 503 });
-      }
-      return new Response(
-        JSON.stringify({
-          dados: [{ CPF: '52998224725', NOME: 'TITULAR RECUPERADO', NASC: '20/08/1988' }],
-          status: 200,
-        }),
-        { status: 200 }
-      );
-    },
-    cfg,
-    {
-      maxRetries: 2,
-      baseBackoffMs: 10,
-      sleepImpl: async (ms) => {
-        delays503.push(ms);
-      },
-      logger: (msg) => logs503.push(msg),
-    }
-  );
-
-  assert.equal(recovered.status, 200);
-  assert.equal(recovered.data?.name, 'TITULAR RECUPERADO');
-  assert.equal(recovered.data?.birthDate, '1988-08-20');
-  assert.equal(attempts503, 3);
-  assert.deepEqual(delays503, [10, 20]);
-  assert.equal(logs503.length, 2);
-  for (const line of logs503) {
-    assert.equal(line.includes('***.***.***-**'), true);
-    assert.equal(line.includes('52998224725'), false, 'Log nunca pode conter CPF em claro');
-    assert.equal(line.includes('529.982'), false, 'Log nunca pode conter prefixo do CPF');
-  }
-
-  // 2. Timeout persistente faz 3 tentativas e retorna 504
-  let timeoutAttempts = 0;
-  const timeoutDelays: number[] = [];
-  const timeoutRes = await lookupAuthorizedCpf(
-    { cpf: '52998224725', lgpdConsent: true },
-    async () => {
-      timeoutAttempts += 1;
-      const err = new Error('The operation timed out');
-      err.name = 'TimeoutError';
-      throw err;
-    },
-    cfg,
-    {
-      maxRetries: 2,
-      baseBackoffMs: 5,
-      sleepImpl: async (ms) => {
-        timeoutDelays.push(ms);
-      },
-    }
-  );
-  assert.equal(timeoutRes.status, 504);
-  assert.equal(timeoutAttempts, 3);
-  assert.deepEqual(timeoutDelays, [5, 10]);
-
-  // 3. Falha de rede persistente faz 3 tentativas e retorna 502
-  let netAttempts = 0;
-  const netRes = await lookupAuthorizedCpf(
-    { cpf: '52998224725', lgpdConsent: true },
-    async () => {
-      netAttempts += 1;
-      throw new TypeError('fetch failed');
-    },
-    cfg,
-    { maxRetries: 2, baseBackoffMs: 1, sleepImpl: async () => {} }
-  );
-  assert.equal(netRes.status, 502);
-  assert.equal(netAttempts, 3);
-
-  // 4. Erros 4xx (400, 401, 404, 429) NÃO disparam retry (exatamente 1 tentativa)
-  for (const [upstreamStatus, expectedStatus] of [
-    [400, 400],
-    [401, 502],
-    [404, 404],
-    [429, 429],
-  ] as const) {
-    let calls4xx = 0;
-    const res4xx = await lookupAuthorizedCpf(
-      { cpf: '52998224725', lgpdConsent: true },
-      async () => {
-        calls4xx += 1;
-        return new Response(JSON.stringify({ message: 'client error' }), { status: upstreamStatus });
-      },
-      cfg,
-      { maxRetries: 2, baseBackoffMs: 1, sleepImpl: async () => {} }
-    );
-    assert.equal(calls4xx, 1, `Status ${upstreamStatus} não pode disparar retry`);
-    assert.equal(res4xx.status, expectedStatus);
-  }
-});
 

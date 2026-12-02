@@ -123,6 +123,7 @@ export interface Tenant {
   phone?: string;
   city?: string;
   state?: string;
+  logoDataUrl?: string;
   planId: PlanId;
   status: TenantStatus;
   trialStartAt?: Timestamp;
@@ -318,6 +319,32 @@ export interface MovingBudget {
   updatedAt?: Timestamp;
 }
 
+export type MovingBudgetExpenseCategory =
+  | 'ajudantes'
+  | 'combustivel'
+  | 'embalagem'
+  | 'pedagio'
+  | 'alimentacao'
+  | 'montagem'
+  | 'manutencao'
+  | 'outros';
+
+export interface MovingBudgetExpense {
+  id: string;
+  tenantId: string;
+  ownerUid: string;
+  budgetId: string;
+  budgetCode: string;
+  category: MovingBudgetExpenseCategory;
+  description: string;
+  amount: number;
+  date: string;
+  paymentMethod: PaymentMethod;
+  notes?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
 export type RevenueCategory = 'frete' | 'servico_extra' | 'outros';
 
 export interface Revenue {
@@ -509,6 +536,17 @@ export const MOVING_BUDGET_STATUS_LABELS: Record<MovingBudgetStatus, string> = {
   converted: 'Convertido em frete',
 };
 
+export const MOVING_BUDGET_EXPENSE_CATEGORY_LABELS: Record<MovingBudgetExpenseCategory, string> = {
+  ajudantes: 'Ajudantes / Chapa',
+  combustivel: 'Combustível',
+  embalagem: 'Material de Embalagem',
+  pedagio: 'Pedágio',
+  alimentacao: 'Alimentação',
+  montagem: 'Montagem / Desmontagem',
+  manutencao: 'Manutenção / Veículo',
+  outros: 'Outros',
+};
+
 export const VEHICLE_STATUS_LABELS: Record<VehicleStatus, string> = {
   available: 'Disponível',
   in_transit: 'Em viagem',
@@ -547,3 +585,21 @@ export function addDaysISO(days: number): string {
   d.setDate(d.getDate() + days);
   return d.toISOString().slice(0, 10);
 }
+
+export function abbreviateAddress(raw: string, maxLen = 24): string {
+  const clean = (raw || '').trim();
+  if (!clean) return '—';
+  const parts = clean
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length >= 2) {
+    const cityState =
+      parts.find((part) => /\s-\s[A-Z]{2}$/.test(part)) || parts[parts.length - 1];
+    if (cityState && cityState.length <= maxLen) return cityState;
+    if (cityState) return `${cityState.slice(0, maxLen - 1).trimEnd()}…`;
+  }
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+

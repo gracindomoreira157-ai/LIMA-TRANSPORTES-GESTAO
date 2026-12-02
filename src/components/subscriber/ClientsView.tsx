@@ -2,16 +2,13 @@ import React, { useState } from 'react';
 import { addDoc, collection, deleteDoc, doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { Pencil, Plus, Search, Trash2, Users, X } from 'lucide-react';
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
-import { useAuth } from '../../contexts/AuthContext';
 import {
   formatBrazilianPhoneMask,
-  normalizeCnpjDigits,
   validateCpfOrCnpj,
   type CnpjLookupResult,
 } from '../../lib/brDocuments';
 import {
   CnpjInfoCard,
-  CpfLookupConsentBox,
   DocumentLookupField,
   QuickCepField,
 } from '../common/DocumentCepTools';
@@ -24,7 +21,6 @@ interface ClientsViewProps {
 }
 
 export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, clients }) => {
-  const { getIdToken } = useAuth();
   const [search, setSearch] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Client | null>(null);
@@ -299,7 +295,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <DocumentLookupField
                   mode="cpf_or_cnpj"
-                  label="CPF / CNPJ (consulta automática)"
+                  label="CPF / CNPJ (consulta automática de CNPJ)"
                   value={documentNum}
                   onChangeValue={(masked) => {
                     setDocumentNum(masked);
@@ -321,28 +317,6 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ tenantId, ownerUid, cl
                   />
                 </div>
               </div>
-
-              <CpfLookupConsentBox
-                cpf={/^\d{1,11}$/.test(normalizeCnpjDigits(documentNum)) ? documentNum : ''}
-                getIdToken={getIdToken}
-                onResult={(res) => {
-                  if (res.name) setName(res.name);
-                  if (res.phone && !phone.trim()) setPhone(formatBrazilianPhoneMask(res.phone));
-                  if (res.email && !email.trim()) setEmail(res.email);
-                  if (res.city && !city.trim()) setCity(res.city);
-                  if (res.state && !stateUf.trim()) setStateUf(res.state);
-                  if (res.cep && !cepLookup.trim()) setCepLookup(res.cep);
-                  const composedAddr = [
-                    res.street,
-                    res.number ? `nº ${res.number}` : '',
-                    res.neighborhood,
-                    res.cep ? `CEP ${res.cep}` : '',
-                  ]
-                    .filter(Boolean)
-                    .join(', ');
-                  if (composedAddr && !address.trim()) setAddress(composedAddr);
-                }}
-              />
 
               <CnpjInfoCard data={cnpjInfo} />
 

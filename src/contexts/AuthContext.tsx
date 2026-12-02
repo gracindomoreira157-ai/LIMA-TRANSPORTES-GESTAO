@@ -42,6 +42,7 @@ import {
   evaluateTenantSubscription,
   isSignupRoutePath,
 } from '../lib/rbac';
+import { isValidCompanyLogoDataUrl } from '../lib/companyLogo';
 import type {
   CompanyInvite,
   Plan,
@@ -98,9 +99,6 @@ function normalizeUserRole(rawRole: string | undefined, email?: string | null): 
     return 'SUPER_ADMIN';
   }
   switch (rawRole) {
-    case 'SUPER_ADMIN':
-    case 'superadmin':
-      return 'SUPER_ADMIN';
     case 'PLATFORM_ADMIN':
       return 'PLATFORM_ADMIN';
     case 'COMPANY_ADMIN':
@@ -167,7 +165,9 @@ interface AuthContextValue {
     phone: string;
     city: string;
     state: string;
+    logoDataUrl?: string;
   }) => Promise<void>;
+  updateCompanyLogo: (logoDataUrl: string) => Promise<void>;
   changeAccountPassword: (params: {
     currentPassword: string;
     newPassword: string;
@@ -627,9 +627,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const isSuperAdmin =
     Boolean(firebaseUser?.emailVerified) &&
-    (isConfiguredSuperAdminEmail(firebaseUser?.email) ||
-      isSuperAdminMarker ||
-      userProfile?.role === 'SUPER_ADMIN');
+    isConfiguredSuperAdminEmail(firebaseUser?.email) &&
+    (isSuperAdminMarker || Boolean(firebaseUser?.email));
 
   const effectiveRole: UserRole = isSuperAdmin
     ? 'SUPER_ADMIN'
@@ -1060,6 +1059,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       phone: string;
       city: string;
       state: string;
+      logoDataUrl?: string;
     }) => {
       const user = auth.currentUser;
       if (!user || !user.emailVerified) {
@@ -1082,21 +1082,65 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const cleanCity = params.city.trim().slice(0, 80);
       const cleanState = params.state.trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2);
 
+      const updatePayload: Record<string, unknown> = {
+        companyName: cleanCompanyName,
+        cnpj: cleanCnpj,
+        phone: cleanPhone,
+        city: cleanCity,
+        state: cleanState,
+        updatedAt: serverTimestamp(),
+      };
+
+      if (typeof params.logoDataUrl === 'string') {
+        if (!isValidCompanyLogoDataUrl(params.logoDataUrl)) {
+          throw new Error('Formato ou tamanho de logo inválido. Envie uma imagem PNG ou JPG.');
+        }
+        updatePayload.logoDataUrl = params.logoDataUrl;
+      }
+
+      const tenantRef = doc(db, 'tenants', tenant.id);
+      try {
+        await updateDoc(tenantRef, updatePayload);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `tenants/${tenant.id}`);
+      }
+    },
+    [tenant, isSuperAdmin]
+  );
+
+  const updateCompanyLogo = useCallback(
+    async (logoDataUrl: string) => {
+      const user = auth.currentUser;
+      if (!user || !user.emailVerified) {
+        throw new Error('Usuário não autenticado ou e-mail não verificado.');
+      }
+      if (!tenant) {
+        throw new Error('Nenhuma transportadora vinculada à conta.');
+      }
+      const isCompanyAdmin =
+        Boolean(tenantMember?.active) &&
+        tenantMember?.tenantId === tenant.id &&
+        (tenantMember.role === 'COMPANY_OWNER' || tenantMember.role === 'COMPANY_ADMIN');
+      if (tenant.ownerUid !== user.uid && !isCompanyAdmin && !isSuperAdmin) {
+        throw new Error(
+          'Apenas o proprietário ou administrador da empresa pode alterar a logo nos orçamentos.'
+        );
+      }
+      if (!isValidCompanyLogoDataUrl(logoDataUrl)) {
+        throw new Error('Formato ou tamanho de logo inválido. Envie uma imagem PNG ou JPG.');
+      }
+
       const tenantRef = doc(db, 'tenants', tenant.id);
       try {
         await updateDoc(tenantRef, {
-          companyName: cleanCompanyName,
-          cnpj: cleanCnpj,
-          phone: cleanPhone,
-          city: cleanCity,
-          state: cleanState,
+          logoDataUrl,
           updatedAt: serverTimestamp(),
         });
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, `tenants/${tenant.id}`);
       }
     },
-    [tenant, isSuperAdmin]
+    [tenant, tenantMember, isSuperAdmin]
   );
 
   const changeAccountPassword = useCallback(
@@ -1170,6 +1214,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         acceptCompanyInvite,
         updateAccountProfile,
         updateCompanyProfile,
+        updateCompanyLogo,
         changeAccountPassword,
         logout,
         getIdToken,

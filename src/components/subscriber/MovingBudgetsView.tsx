@@ -18,8 +18,11 @@ import {
   Pencil,
   Plus,
   Printer,
+  Receipt,
   Search,
   Trash2,
+  TrendingUp,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
@@ -30,13 +33,19 @@ import {
 import { OperationType, db, handleFirestoreError } from '../../lib/firebase';
 import {
   buildFreightPayloadFromMovingBudget,
+  buildMovingBudgetExpenseWritePayload,
   buildMovingBudgetWritePayload,
   calculateMovingBudgetTotals,
+  canManageMovingBudgetExpenses,
   computeMovingBudgetDashboardMetrics,
+  createDefaultMovingBudgetExpenseForm,
   createDefaultMovingBudgetForm,
   filterMovingBudgets,
   formatMovingAddressFull,
   formatMovingLocationShort,
+  groupMovingBudgetExpensesByBudget,
+  summarizeMovingBudgetFinancials,
+  type MovingBudgetExpenseFormInput,
   type MovingBudgetFormInput,
 } from '../../lib/movingBudgets';
 import {
@@ -44,6 +53,7 @@ import {
   generateMovingBudgetPdf,
 } from '../../lib/pdfAndWhatsApp';
 import {
+  MOVING_BUDGET_EXPENSE_CATEGORY_LABELS,
   MOVING_BUDGET_STATUS_LABELS,
   MOVING_PROPERTY_TYPE_LABELS,
   PAYMENT_METHOD_LABELS,
@@ -51,17 +61,22 @@ import {
   formatDateBR,
   type Client,
   type MovingBudget,
+  type MovingBudgetExpense,
+  type MovingBudgetExpenseCategory,
   type MovingBudgetStatus,
   type MovingPropertyType,
   type PaymentMethod,
   type Tenant,
 } from '../../types/domain';
+import { hasCompanyLogo } from '../../lib/companyLogo';
+import { CompanyLogoToolbarButton } from '../common/CompanyLogoControl';
 import { QuickCepField } from '../common/DocumentCepTools';
 
 interface MovingBudgetsViewProps {
   tenant: Tenant;
   ownerUid: string;
   movingBudgets: MovingBudget[];
+  movingBudgetExpenses: MovingBudgetExpense[];
   clients: Client[];
   nextFreightNumber: number;
   canConvertToFreight: boolean;
@@ -81,6 +96,7 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
   tenant,
   ownerUid,
   movingBudgets,
+  movingBudgetExpenses,
   clients,
   nextFreightNumber,
   canConvertToFreight,
@@ -98,14 +114,62 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  const [viewing, setViewing] = useState<MovingBudget | null>(null);
+  const [viewingId, setViewingId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<MovingBudget | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
-  const metrics = useMemo(
-    () => computeMovingBudgetDashboardMetrics(movingBudgets),
-    [movingBudgets]
+  // Post-approval expenses & profit control modal state
+  const [expenseModalBudgetId, setExpenseModalBudgetId] = useState<string | null>(null);
+  const [editingExpense, setEditingExpense] = useState<MovingBudgetExpense | null>(null);
+  const [expenseForm, setExpenseForm] = useState<MovingBudgetExpenseFormInput>(() =>
+    createDefaultMovingBudgetExpenseForm()
   );
+  const [expenseSaving, setExpenseSaving] = useState(false);
+  const [expenseError, setExpenseError] = useState<string | null>(null);
+
+  const expensesByBudget = useMemo(
+    () => groupMovingBudgetExpensesByBudget(movingBudgetExpenses),
+    [movingBudgetExpenses]
+  );
+
+  const metrics = useMemo(
+    () => computeMovingBudgetDashboardMetrics(movingBudgets, movingBudgetExpenses),
+    [movingBudgets, movingBudgetExpenses]
+  );
+
+  const viewing = useMemo(
+    () => (viewingId ? movingBudgets.find((b) => b.id === viewingId) || null : null),
+    [viewingId, movingBudgets]
+  );
+
+  const expenseModalBudget = useMemo(
+    () =>
+      expenseModalBudgetId
+        ? movingBudgets.find((b) => b.id === expenseModalBudgetId) || null
+        : null,
+    [expenseModalBudgetId, movingBudgets]
+  );
+
+  const modalBudgetExpenses = useMemo(
+    () => (expenseModalBudget ? expensesByBudget.get(expenseModalBudget.id) || [] : []),
+    [expenseModalBudget, expensesByBudget]
+  );
+
+  const modalBudgetFinancials = useMemo(
+    () =>
+      expenseModalBudget
+        ? summarizeMovingBudgetFinancials(expenseModalBudget, modalBudgetExpenses)
+        : null,
+    [expenseModalBudget, modalBudgetExpenses]
+  );
+
+  const modalExpensesByCategory = useMemo(() => {
+    const totals = new Map<MovingBudgetExpenseCategory, number>();
+    for (const exp of modalBudgetExpenses) {
+      totals.set(exp.category, (totals.get(exp.category) || 0) + exp.amount);
+    }
+    return Array.from(totals.entries()).sort((a, b) => b[1] - a[1]);
+  }, [modalBudgetExpenses]);
 
   const filtered = useMemo(
     () =>
@@ -320,9 +384,20 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
     const target = deleting;
     setBusyActionId(target.id);
     const colPath = `tenants/${tenant.id}/movingBudgets`;
+    const linkedExpenses = expensesByBudget.get(target.id) || [];
     try {
-      await deleteDoc(doc(db, colPath, target.id));
-      if (viewing?.id === target.id) setViewing(null);
+      if (linkedExpenses.length > 0) {
+        const batch = writeBatch(db);
+        batch.delete(doc(db, colPath, target.id));
+        linkedExpenses.forEach((exp) => {
+          batch.delete(doc(db, `tenants/${tenant.id}/movingBudgetExpenses`, exp.id));
+        });
+        await batch.commit();
+      } else {
+        await deleteDoc(doc(db, colPath, target.id));
+      }
+      if (viewingId === target.id) setViewingId(null);
+      if (expenseModalBudgetId === target.id) setExpenseModalBudgetId(null);
       setDeleting(null);
       showSuccess(`Orçamento ${target.code} excluído.`);
     } catch (error) {
@@ -332,16 +407,155 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
     }
   };
 
-  const handleConvertToFreight = async (budget: MovingBudget) => {
-    if (!canConvertToFreight || budget.status === 'converted') return;
+  const handleQuickApprove = async (budget: MovingBudget) => {
+    if (canManageMovingBudgetExpenses(budget.status)) return;
     setBusyActionId(budget.id);
+    const docPath = `tenants/${tenant.id}/movingBudgets/${budget.id}`;
     try {
-      const { freightCode, freightData } = buildFreightPayloadFromMovingBudget({
+      await updateDoc(doc(db, `tenants/${tenant.id}/movingBudgets`, budget.id), {
+        status: 'approved',
+        updatedAt: serverTimestamp(),
+      });
+      showSuccess(
+        `Orçamento ${budget.code} aprovado! Agora você já pode lançar despesas e acompanhar o lucro.`
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const openExpensesModal = (budget: MovingBudget) => {
+    if (!canManageMovingBudgetExpenses(budget.status)) return;
+    setExpenseError(null);
+    setEditingExpense(null);
+    setExpenseForm(createDefaultMovingBudgetExpenseForm(budget.movingDate));
+    setExpenseModalBudgetId(budget.id);
+  };
+
+  const startEditExpense = (exp: MovingBudgetExpense) => {
+    setExpenseError(null);
+    setEditingExpense(exp);
+    setExpenseForm({
+      category: exp.category,
+      description: exp.description,
+      amount: String(exp.amount),
+      date: exp.date || '',
+      paymentMethod: exp.paymentMethod || 'pix',
+      notes: exp.notes || '',
+    });
+  };
+
+  const cancelEditExpense = () => {
+    setExpenseError(null);
+    setEditingExpense(null);
+    setExpenseForm(createDefaultMovingBudgetExpenseForm(expenseModalBudget?.movingDate));
+  };
+
+  const handleSaveExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!expenseModalBudget) return;
+    setExpenseError(null);
+
+    let payload: ReturnType<typeof buildMovingBudgetExpenseWritePayload>;
+    try {
+      payload = buildMovingBudgetExpenseWritePayload({
+        budget: expenseModalBudget,
+        input: expenseForm,
+      });
+    } catch (err) {
+      setExpenseError(err instanceof Error ? err.message : 'Verifique os dados da despesa.');
+      return;
+    }
+
+    setExpenseSaving(true);
+    const colPath = `tenants/${tenant.id}/movingBudgetExpenses`;
+    try {
+      if (editingExpense) {
+        await updateDoc(doc(db, colPath, editingExpense.id), {
+          budgetCode: payload.budgetCode,
+          category: payload.category,
+          description: payload.description,
+          amount: payload.amount,
+          date: payload.date,
+          paymentMethod: payload.paymentMethod,
+          notes: payload.notes,
+          updatedAt: serverTimestamp(),
+        });
+        showSuccess(`Despesa atualizada no orçamento ${expenseModalBudget.code}.`);
+      } else {
+        await addDoc(collection(db, colPath), {
+          ...payload,
+          tenantId: tenant.id,
+          ownerUid: ownerUid || tenant.ownerUid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        showSuccess(`Despesa lançada no orçamento ${expenseModalBudget.code}.`);
+      }
+      setEditingExpense(null);
+      setExpenseForm(createDefaultMovingBudgetExpenseForm(expenseModalBudget.movingDate));
+    } catch (error) {
+      setExpenseError('Não foi possível salvar a despesa. Verifique sua conexão e permissões.');
+      handleFirestoreError(
+        error,
+        editingExpense ? OperationType.UPDATE : OperationType.CREATE,
+        editingExpense ? `${colPath}/${editingExpense.id}` : colPath
+      );
+    } finally {
+      setExpenseSaving(false);
+    }
+  };
+
+  const handleDeleteExpense = async (exp: MovingBudgetExpense) => {
+    setBusyActionId(exp.id);
+    const colPath = `tenants/${tenant.id}/movingBudgetExpenses`;
+    try {
+      await deleteDoc(doc(db, colPath, exp.id));
+      if (editingExpense?.id === exp.id) {
+        cancelEditExpense();
+      }
+      showSuccess('Despesa removida do orçamento.');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `${colPath}/${exp.id}`);
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const isAlreadyConverted = (budget: MovingBudget) =>
+    budget.status === 'converted' || Boolean(budget.convertedFreightId);
+
+  const handleConvertToFreight = async (budget: MovingBudget) => {
+    if (!canConvertToFreight) return;
+    if (isAlreadyConverted(budget)) {
+      showSuccess(
+        budget.convertedFreightCode
+          ? `Orçamento ${budget.code} já foi convertido no frete ${budget.convertedFreightCode}.`
+          : `Orçamento ${budget.code} já foi convertido em frete.`
+      );
+      return;
+    }
+
+    let built: ReturnType<typeof buildFreightPayloadFromMovingBudget>;
+    try {
+      built = buildFreightPayloadFromMovingBudget({
         budget,
         tenantId: tenant.id,
         ownerUid: ownerUid || tenant.ownerUid,
         nextFreightNumber,
       });
+    } catch (err) {
+      showSuccess(
+        err instanceof Error ? err.message : 'Este orçamento de mudança já foi convertido em frete.'
+      );
+      return;
+    }
+
+    setBusyActionId(budget.id);
+    try {
+      const { freightCode, freightData } = built;
 
       const batch = writeBatch(db);
       const freightRef = doc(collection(db, `tenants/${tenant.id}/freights`));
@@ -358,7 +572,7 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
       });
 
       await batch.commit();
-      setViewing(null);
+      setViewingId(null);
       showSuccess(`Orçamento ${budget.code} convertido no frete ${freightCode}.`);
       onConvertedToFreight();
     } catch (error) {
@@ -400,43 +614,52 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
         </div>
       )}
 
-      {/* KPI Strip */}
+      {/* KPI Strip — Controle de Faturamento, Despesas e Lucro */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         <div className="bg-white border border-neutral-200 rounded-xl p-4">
-          <div className="text-[11px] font-medium text-neutral-500">Total de Orçamentos</div>
+          <div className="text-[11px] font-medium text-neutral-500">Orçamentos de Mudança</div>
           <div className="mt-1.5 text-2xl font-mono font-bold text-neutral-950 tabular-nums">
             {metrics.totalCount}
           </div>
           <div className="mt-1 text-[11px] text-neutral-500 tabular-nums">
-            {metrics.sentCount} enviados / aguardando
+            {metrics.approvedCount + metrics.convertedCount} aprovados · {metrics.sentCount} enviados
           </div>
         </div>
 
         <div className="bg-white border border-neutral-200 rounded-xl p-4">
-          <div className="text-[11px] font-medium text-neutral-500">Aprovados</div>
-          <div className="mt-1.5 text-2xl font-mono font-bold text-emerald-700 tabular-nums">
-            {metrics.approvedCount}
+          <div className="text-[11px] font-medium text-neutral-500">Faturamento Aprovado</div>
+          <div className="mt-1.5 text-xl font-mono font-bold text-neutral-950 tabular-nums truncate">
+            {formatBRL(metrics.approvedRevenue)}
+          </div>
+          <div className="mt-1 text-[11px] text-neutral-500 tabular-nums truncate">
+            Total em propostas: {formatBRL(metrics.totalProposedValue)}
+          </div>
+        </div>
+
+        <div className="bg-white border border-neutral-200 rounded-xl p-4">
+          <div className="text-[11px] font-medium text-neutral-500">Despesas das Mudanças</div>
+          <div className="mt-1.5 text-xl font-mono font-bold text-amber-700 tabular-nums truncate">
+            {formatBRL(metrics.approvedExpenses)}
           </div>
           <div className="mt-1 text-[11px] text-neutral-500 tabular-nums">
-            {metrics.rejectedCount} recusados
+            {metrics.expensesCount} lançamento(s) pós-aprovação
           </div>
         </div>
 
-        <div className="bg-white border border-neutral-200 rounded-xl p-4">
-          <div className="text-[11px] font-medium text-neutral-500">Valor em Propostas</div>
-          <div className="mt-1.5 text-xl font-mono font-bold text-neutral-950 tabular-nums truncate">
-            {formatBRL(metrics.totalProposedValue)}
+        <div className="bg-neutral-950 text-white border border-neutral-900 rounded-xl p-4">
+          <div className="flex items-center justify-between text-[11px] font-medium text-neutral-400">
+            <span>Lucro Líquido</span>
+            <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
           </div>
-          <div className="mt-1 text-[11px] text-neutral-500">Soma dos orçamentos</div>
-        </div>
-
-        <div className="bg-white border border-emerald-200 rounded-xl p-4 bg-emerald-50/40">
-          <div className="text-[11px] font-medium text-emerald-800">Convertidos em Frete</div>
-          <div className="mt-1.5 text-xl font-mono font-bold text-emerald-700 tabular-nums truncate">
-            {formatBRL(metrics.totalConvertedValue)}
+          <div
+            className={`mt-1.5 text-xl font-mono font-bold tabular-nums truncate ${
+              metrics.approvedNetProfit >= 0 ? 'text-emerald-400' : 'text-red-400'
+            }`}
+          >
+            {formatBRL(metrics.approvedNetProfit)}
           </div>
-          <div className="mt-1 text-[11px] text-emerald-700 tabular-nums">
-            {metrics.convertedCount} mudança(s) convertida(s)
+          <div className="mt-1 text-[11px] text-neutral-400 tabular-nums">
+            Margem média: {metrics.averageMarginPercent.toFixed(1)}%
           </div>
         </div>
       </div>
@@ -494,6 +717,8 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
               </button>
             )}
 
+            <CompanyLogoToolbarButton tenant={tenant} docLabel="ORÇAMENTO DE MUDANÇA" />
+
             <button
               type="button"
               onClick={openCreate}
@@ -537,111 +762,163 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
                   <th className="py-2.5 px-4">Origem → Destino</th>
                   <th className="py-2.5 px-4">Data Prevista</th>
                   <th className="py-2.5 px-4">Status</th>
-                  <th className="py-2.5 px-4 text-right">Valor Total</th>
+                  <th className="py-2.5 px-4 text-right">Faturamento</th>
+                  <th className="py-2.5 px-4 text-right">Despesas / Lucro</th>
                   <th className="py-2.5 px-4 text-right">PDF / Ações</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-neutral-100 text-xs">
-                {filtered.map((b) => (
-                  <tr key={b.id} className="hover:bg-neutral-50/70">
-                    <td className="py-3 px-4 font-mono font-bold text-neutral-950 whitespace-nowrap">
-                      {b.code}
-                      {b.convertedFreightCode && (
-                        <div className="text-[10px] font-normal text-emerald-700">
-                          Frete {b.convertedFreightCode}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="font-semibold text-neutral-900">{b.clientName}</div>
-                      {b.clientPhone && (
-                        <div className="text-[11px] font-mono text-neutral-500">{b.clientPhone}</div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-neutral-700">
-                      <div className="whitespace-nowrap">
-                        {formatMovingLocationShort(b.originCity, b.originState, b.originAddress)} →{' '}
-                        {formatMovingLocationShort(
-                          b.destinationCity,
-                          b.destinationState,
-                          b.destinationAddress
+                {filtered.map((b) => {
+                  const isApproved = canManageMovingBudgetExpenses(b.status);
+                  const budgetExpenses = expensesByBudget.get(b.id) || [];
+                  const fin = summarizeMovingBudgetFinancials(b, budgetExpenses);
+                  return (
+                    <tr key={b.id} className="hover:bg-neutral-50/70">
+                      <td className="py-3 px-4 font-mono font-bold text-neutral-950 whitespace-nowrap">
+                        {b.code}
+                        {b.convertedFreightCode && (
+                          <div className="text-[10px] font-normal text-emerald-700">
+                            Frete {b.convertedFreightCode}
+                          </div>
                         )}
-                      </div>
-                      <div className="text-[11px] text-neutral-500">
-                        {b.roomsCount} qto(s) · {b.boxesCount} cx · {b.helpersCount} ajud.
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 font-mono text-neutral-600 whitespace-nowrap">
-                      {formatDateBR(b.movingDate)}
-                    </td>
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      <span
-                        className={`inline-flex items-center px-2 py-0.5 text-[11px] font-semibold rounded border ${STATUS_STYLE[b.status]}`}
-                      >
-                        {MOVING_BUDGET_STATUS_LABELS[b.status]}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-neutral-950 whitespace-nowrap">
-                      {formatBRL(b.totalValue)}
-                    </td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setViewing(b)}
-                          title="Visualizar detalhes"
-                          className="p-1.5 text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 rounded-md"
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="font-semibold text-neutral-900">{b.clientName}</div>
+                        {b.clientPhone && (
+                          <div className="text-[11px] font-mono text-neutral-500">{b.clientPhone}</div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-neutral-700">
+                        <div className="whitespace-nowrap">
+                          {formatMovingLocationShort(b.originCity, b.originState, b.originAddress)} →{' '}
+                          {formatMovingLocationShort(
+                            b.destinationCity,
+                            b.destinationState,
+                            b.destinationAddress
+                          )}
+                        </div>
+                        <div className="text-[11px] text-neutral-500">
+                          {b.roomsCount} qto(s) · {b.boxesCount} cx · {b.helpersCount} ajud.
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 font-mono text-neutral-600 whitespace-nowrap">
+                        {formatDateBR(b.movingDate)}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 text-[11px] font-semibold rounded border ${STATUS_STYLE[b.status]}`}
                         >
-                          <Eye className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => generateMovingBudgetPdf(b, tenant, { save: true })}
-                          title="Baixar PDF"
-                          className="p-1.5 text-neutral-700 hover:text-emerald-700 hover:bg-emerald-50 rounded-md"
-                        >
-                          <FileDown className="w-3.5 h-3.5" />
-                        </button>
-                        <a
-                          href={buildMovingBudgetWhatsAppUrl(b, tenant)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          title="Enviar no WhatsApp"
-                          className="p-1.5 text-emerald-700 hover:bg-emerald-50 rounded-md"
-                        >
-                          <MessageCircle className="w-3.5 h-3.5" />
-                        </a>
-                        {canConvertToFreight && b.status !== 'converted' && (
+                          {MOVING_BUDGET_STATUS_LABELS[b.status]}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-neutral-950 whitespace-nowrap">
+                        {formatBRL(b.totalValue)}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        {isApproved ? (
                           <button
                             type="button"
-                            disabled={busyActionId === b.id}
-                            onClick={() => void handleConvertToFreight(b)}
-                            title="Converter em Frete"
-                            className="p-1.5 text-neutral-700 hover:text-emerald-700 hover:bg-emerald-50 rounded-md disabled:opacity-50"
+                            onClick={() => openExpensesModal(b)}
+                            title="Clique para gerenciar despesas e lucro desta mudança"
+                            className="inline-flex flex-col items-end text-right hover:opacity-80 transition-opacity"
                           >
-                            <ArrowRightLeft className="w-3.5 h-3.5" />
+                            <span
+                              className={`font-mono font-bold tabular-nums ${
+                                fin.netProfit >= 0 ? 'text-emerald-700' : 'text-red-600'
+                              }`}
+                            >
+                              {formatBRL(fin.netProfit)}
+                            </span>
+                            <span className="text-[10px] font-mono text-neutral-500 tabular-nums">
+                              Desp: {formatBRL(fin.totalExpenses)} ({fin.marginPercent.toFixed(0)}%)
+                            </span>
                           </button>
+                        ) : (
+                          <span className="text-[11px] text-neutral-400">Após aprovação</span>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => openEdit(b)}
-                          title="Editar"
-                          className="p-1.5 text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 rounded-md"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeleting(b)}
-                          title="Excluir"
-                          className="p-1.5 text-neutral-500 hover:text-red-600 hover:bg-red-50 rounded-md"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          {!isApproved && b.status !== 'rejected' && (
+                            <button
+                              type="button"
+                              disabled={busyActionId === b.id}
+                              onClick={() => void handleQuickApprove(b)}
+                              title="Aprovar orçamento para lançar despesas"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Aprovar
+                            </button>
+                          )}
+                          {isApproved && (
+                            <button
+                              type="button"
+                              onClick={() => openExpensesModal(b)}
+                              title="Lançar despesas e controlar lucro"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-neutral-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md"
+                            >
+                              <Wallet className="w-3.5 h-3.5 text-amber-700" />
+                              Despesas{budgetExpenses.length > 0 ? ` (${budgetExpenses.length})` : ''}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setViewingId(b.id)}
+                            title="Visualizar detalhes"
+                            className="p-1.5 text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 rounded-md"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => generateMovingBudgetPdf(b, tenant, { save: true })}
+                            title="Baixar PDF"
+                            className="p-1.5 text-neutral-700 hover:text-emerald-700 hover:bg-emerald-50 rounded-md"
+                          >
+                            <FileDown className="w-3.5 h-3.5" />
+                          </button>
+                          <a
+                            href={buildMovingBudgetWhatsAppUrl(b, tenant)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Enviar no WhatsApp"
+                            className="p-1.5 text-emerald-700 hover:bg-emerald-50 rounded-md"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                          </a>
+                          {canConvertToFreight && !isAlreadyConverted(b) && (
+                            <button
+                              type="button"
+                              disabled={busyActionId === b.id}
+                              onClick={() => void handleConvertToFreight(b)}
+                              title="Converter em Frete"
+                              className="p-1.5 text-neutral-700 hover:text-emerald-700 hover:bg-emerald-50 rounded-md disabled:opacity-50"
+                            >
+                              <ArrowRightLeft className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openEdit(b)}
+                            title="Editar"
+                            className="p-1.5 text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 rounded-md"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleting(b)}
+                            title="Excluir"
+                            className="p-1.5 text-neutral-500 hover:text-red-600 hover:bg-red-50 rounded-md"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1308,26 +1585,38 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
       {viewing && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div className="bg-white border border-neutral-200 rounded-xl w-full max-w-3xl max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-neutral-200">
-              <div>
-                <div className="flex items-center gap-2">
-                  <h3 className="text-base font-bold text-neutral-950">
-                    Orçamento {viewing.code}
-                  </h3>
-                  <span
-                    className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${STATUS_STYLE[viewing.status]}`}
-                  >
-                    {MOVING_BUDGET_STATUS_LABELS[viewing.status]}
-                  </span>
+            <div className="flex items-center justify-between gap-3 px-6 py-4 border-b border-neutral-200">
+              <div className="flex items-center gap-3 min-w-0">
+                {hasCompanyLogo(tenant.logoDataUrl) && (
+                  <div className="h-11 max-w-[84px] px-2 py-1 rounded-lg bg-neutral-50 border border-neutral-200 flex items-center justify-center shrink-0">
+                    <img
+                      src={tenant.logoDataUrl}
+                      alt={tenant.companyName}
+                      className="max-h-8 max-w-[72px] w-auto object-contain"
+                    />
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-base font-bold text-neutral-950">
+                      Orçamento {viewing.code}
+                    </h3>
+                    <span
+                      className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${STATUS_STYLE[viewing.status]}`}
+                    >
+                      {MOVING_BUDGET_STATUS_LABELS[viewing.status]}
+                    </span>
+                  </div>
+                  <p className="text-xs text-neutral-500 mt-0.5 truncate">
+                    {tenant.companyName} · {viewing.clientName} · Data prevista:{' '}
+                    {formatDateBR(viewing.movingDate)}
+                  </p>
                 </div>
-                <p className="text-xs text-neutral-500 mt-0.5">
-                  {viewing.clientName} · Data prevista: {formatDateBR(viewing.movingDate)}
-                </p>
               </div>
               <button
                 type="button"
-                onClick={() => setViewing(null)}
-                className="p-1.5 text-neutral-400 hover:text-neutral-700 rounded-lg"
+                onClick={() => setViewingId(null)}
+                className="p-1.5 text-neutral-400 hover:text-neutral-700 rounded-lg shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1427,6 +1716,90 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
                 </div>
               </div>
 
+              {/* Post-approval Financial Control inside Details Modal */}
+              {(() => {
+                const isApproved = canManageMovingBudgetExpenses(viewing.status);
+                const list = expensesByBudget.get(viewing.id) || [];
+                const fin = summarizeMovingBudgetFinancials(viewing, list);
+                if (!isApproved) {
+                  return (
+                    <div className="p-4 rounded-lg border border-dashed border-neutral-300 bg-neutral-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <div className="font-bold text-neutral-900">
+                          Controle de Despesas e Lucro (Pós-aprovação)
+                        </div>
+                        <p className="text-neutral-500 mt-0.5">
+                          Aprove este orçamento para liberar o lançamento de despesas reais da mudança e acompanhar o lucro líquido.
+                        </p>
+                      </div>
+                      {viewing.status !== 'rejected' && (
+                        <button
+                          type="button"
+                          disabled={busyActionId === viewing.id}
+                          onClick={() => void handleQuickApprove(viewing)}
+                          className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg whitespace-nowrap shrink-0 disabled:opacity-60"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Aprovar Orçamento
+                        </button>
+                      )}
+                    </div>
+                  );
+                }
+                return (
+                  <div className="p-4 rounded-lg bg-neutral-950 text-white space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-bold text-white flex items-center gap-1.5">
+                        <Receipt className="w-4 h-4 text-emerald-400" />
+                        Controle de Faturamento e Lucro
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = viewing;
+                          setViewingId(null);
+                          openExpensesModal(target);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg"
+                      >
+                        <Wallet className="w-3.5 h-3.5" />
+                        Gerenciar Despesas ({list.length})
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+                      <div>
+                        <div className="text-[11px] text-neutral-400">Faturamento</div>
+                        <div className="text-sm font-mono font-bold tabular-nums">
+                          {formatBRL(fin.revenue)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-neutral-400">Despesas</div>
+                        <div className="text-sm font-mono font-bold tabular-nums text-amber-400">
+                          {formatBRL(fin.totalExpenses)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-neutral-400">Lucro Líquido</div>
+                        <div
+                          className={`text-sm font-mono font-bold tabular-nums ${
+                            fin.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'
+                          }`}
+                        >
+                          {formatBRL(fin.netProfit)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-neutral-400">Margem</div>
+                        <div className="text-sm font-mono font-bold tabular-nums text-neutral-200">
+                          {fin.marginPercent.toFixed(1)}%
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
               {viewing.notes && (
                 <div className="p-3.5 rounded-lg border border-neutral-200">
                   <div className="font-bold text-neutral-900 mb-1">Observações</div>
@@ -1464,7 +1837,7 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2">
-                  {canConvertToFreight && viewing.status !== 'converted' && (
+                  {canConvertToFreight && !isAlreadyConverted(viewing) && (
                     <button
                       type="button"
                       disabled={busyActionId === viewing.id}
@@ -1479,7 +1852,7 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
                     type="button"
                     onClick={() => {
                       const target = viewing;
-                      setViewing(null);
+                      setViewingId(null);
                       openEdit(target);
                     }}
                     className="px-3.5 py-2 border border-neutral-300 hover:bg-neutral-100 text-neutral-800 font-semibold rounded-lg"
@@ -1487,6 +1860,331 @@ export const MovingBudgetsView: React.FC<MovingBudgetsViewProps> = ({
                     Editar
                   </button>
                 </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Post-Approval Expenses & Profit Control Modal */}
+      {expenseModalBudget && modalBudgetFinancials && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="bg-white border border-neutral-200 rounded-xl w-full max-w-2xl max-h-[92vh] overflow-y-auto">
+            <div className="sticky top-0 z-10 bg-white flex items-center justify-between gap-3 px-6 py-4 border-b border-neutral-200">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-base font-bold text-neutral-950">
+                    Despesas e Lucro — {expenseModalBudget.code}
+                  </h3>
+                  <span
+                    className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${STATUS_STYLE[expenseModalBudget.status]}`}
+                  >
+                    {MOVING_BUDGET_STATUS_LABELS[expenseModalBudget.status]}
+                  </span>
+                </div>
+                <p className="text-xs text-neutral-500 truncate mt-0.5">
+                  {expenseModalBudget.clientName} ·{' '}
+                  {formatMovingLocationShort(
+                    expenseModalBudget.originCity,
+                    expenseModalBudget.originState,
+                    expenseModalBudget.originAddress
+                  )}{' '}
+                  →{' '}
+                  {formatMovingLocationShort(
+                    expenseModalBudget.destinationCity,
+                    expenseModalBudget.destinationState,
+                    expenseModalBudget.destinationAddress
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setExpenseModalBudgetId(null);
+                  setEditingExpense(null);
+                  setExpenseError(null);
+                }}
+                className="p-1.5 text-neutral-400 hover:text-neutral-700 rounded-lg shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5">
+              {/* Live Revenue / Expenses / Net Profit Summary */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4 rounded-xl bg-neutral-950 text-white">
+                <div>
+                  <div className="text-[11px] text-neutral-400">Faturamento</div>
+                  <div className="text-base font-mono font-bold tabular-nums mt-0.5">
+                    {formatBRL(modalBudgetFinancials.revenue)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-neutral-400">Despesas Reais</div>
+                  <div className="text-base font-mono font-bold tabular-nums text-amber-400 mt-0.5">
+                    {formatBRL(modalBudgetFinancials.totalExpenses)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-neutral-400">Lucro Líquido</div>
+                  <div
+                    className={`text-base font-mono font-bold tabular-nums mt-0.5 ${
+                      modalBudgetFinancials.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'
+                    }`}
+                  >
+                    {formatBRL(modalBudgetFinancials.netProfit)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-neutral-400">Margem de Lucro</div>
+                  <div className="text-base font-mono font-bold tabular-nums text-neutral-200 mt-0.5">
+                    {modalBudgetFinancials.marginPercent.toFixed(1)}%
+                  </div>
+                </div>
+              </div>
+
+              {/* Category Summary Strip */}
+              {modalExpensesByCategory.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {modalExpensesByCategory.map(([cat, sum]) => (
+                    <div
+                      key={cat}
+                      className="px-2.5 py-1.5 rounded-lg bg-neutral-50 border border-neutral-200 text-[11px] flex items-center gap-1.5"
+                    >
+                      <span className="text-neutral-600">
+                        {MOVING_BUDGET_EXPENSE_CATEGORY_LABELS[cat]}:
+                      </span>
+                      <span className="font-mono font-bold text-neutral-900 tabular-nums">
+                        {formatBRL(sum)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Add / Edit Expense Form */}
+              <form
+                onSubmit={handleSaveExpense}
+                className="p-4 rounded-xl bg-neutral-50 border border-neutral-200 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-neutral-900">
+                    {editingExpense
+                      ? 'Editar Despesa da Mudança'
+                      : 'Lançar Nova Despesa nesta Mudança'}
+                  </div>
+                  {editingExpense && (
+                    <button
+                      type="button"
+                      onClick={cancelEditExpense}
+                      className="text-[11px] font-semibold text-neutral-500 hover:text-neutral-900"
+                    >
+                      Cancelar edição
+                    </button>
+                  )}
+                </div>
+
+                {expenseError && (
+                  <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700">
+                    {expenseError}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-neutral-600 mb-1">
+                      Categoria
+                    </label>
+                    <select
+                      value={expenseForm.category}
+                      onChange={(e) =>
+                        setExpenseForm((prev) => ({
+                          ...prev,
+                          category: e.target.value as MovingBudgetExpenseCategory,
+                        }))
+                      }
+                      className="w-full px-3 py-2 text-xs bg-white border border-neutral-300 rounded-lg"
+                    >
+                      {(
+                        Object.entries(MOVING_BUDGET_EXPENSE_CATEGORY_LABELS) as [
+                          MovingBudgetExpenseCategory,
+                          string,
+                        ][]
+                      ).map(([k, label]) => (
+                        <option key={k} value={k}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-medium text-neutral-600 mb-1">
+                      Descrição *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={160}
+                      value={expenseForm.description}
+                      onChange={(e) =>
+                        setExpenseForm((prev) => ({ ...prev, description: e.target.value }))
+                      }
+                      placeholder="Ex.: Diária 2 ajudantes, Diesel, Plástico bolha..."
+                      className="w-full px-3 py-2 text-xs bg-white border border-neutral-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-neutral-600 mb-1">
+                      Valor (R$) *
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      required
+                      value={expenseForm.amount}
+                      onChange={(e) =>
+                        setExpenseForm((prev) => ({ ...prev, amount: e.target.value }))
+                      }
+                      placeholder="0,00"
+                      className="w-full px-3 py-2 text-xs font-mono bg-white border border-neutral-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-neutral-600 mb-1">
+                      Data *
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={expenseForm.date}
+                      onChange={(e) =>
+                        setExpenseForm((prev) => ({ ...prev, date: e.target.value }))
+                      }
+                      className="w-full px-3 py-2 text-xs font-mono bg-white border border-neutral-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-neutral-600 mb-1">
+                      Pagamento
+                    </label>
+                    <select
+                      value={expenseForm.paymentMethod}
+                      onChange={(e) =>
+                        setExpenseForm((prev) => ({
+                          ...prev,
+                          paymentMethod: e.target.value as PaymentMethod,
+                        }))
+                      }
+                      className="w-full px-3 py-2 text-xs bg-white border border-neutral-300 rounded-lg"
+                    >
+                      <option value="pix">Pix</option>
+                      <option value="dinheiro">Dinheiro</option>
+                      <option value="cartao">Cartão</option>
+                      <option value="transferencia">Transferência</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-neutral-600 mb-1">
+                    Observações (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={400}
+                    value={expenseForm.notes || ''}
+                    onChange={(e) =>
+                      setExpenseForm((prev) => ({ ...prev, notes: e.target.value }))
+                    }
+                    placeholder="Comprovante, nome do ajudante, posto..."
+                    className="w-full px-3 py-2 text-xs bg-white border border-neutral-300 rounded-lg"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2">
+                  {editingExpense && (
+                    <button
+                      type="button"
+                      onClick={cancelEditExpense}
+                      className="px-3.5 py-2 text-xs font-semibold text-neutral-600 hover:bg-neutral-200 rounded-lg"
+                    >
+                      Cancelar
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={expenseSaving}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg disabled:opacity-60"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {expenseSaving
+                      ? 'Salvando...'
+                      : editingExpense
+                      ? 'Salvar Alteração'
+                      : 'Adicionar Despesa'}
+                  </button>
+                </div>
+              </form>
+
+              {/* Expense List */}
+              <div>
+                <h4 className="text-xs font-bold text-neutral-900 mb-2">
+                  Despesas Lançadas ({modalBudgetExpenses.length})
+                </h4>
+                {modalBudgetExpenses.length === 0 ? (
+                  <p className="text-xs text-neutral-500 py-5 text-center border border-dashed border-neutral-200 rounded-lg">
+                    Nenhuma despesa lançada neste orçamento ainda. Adicione custos reais como ajudantes, combustível, pedágios ou embalagem para calcular o lucro líquido.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-neutral-100 border border-neutral-200 rounded-lg">
+                    {modalBudgetExpenses.map((ex) => (
+                      <div
+                        key={ex.id}
+                        className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-neutral-900 truncate">
+                            {ex.description}
+                          </div>
+                          <div className="text-[11px] text-neutral-500">
+                            {MOVING_BUDGET_EXPENSE_CATEGORY_LABELS[ex.category]} ·{' '}
+                            {formatDateBR(ex.date)} · {PAYMENT_METHOD_LABELS[ex.paymentMethod]}
+                          </div>
+                          {ex.notes && (
+                            <div className="text-[11px] text-neutral-400 truncate mt-0.5">
+                              {ex.notes}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono font-bold tabular-nums text-neutral-950">
+                            {formatBRL(ex.amount)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => startEditExpense(ex)}
+                            className="p-1 text-neutral-400 hover:text-neutral-900"
+                            title="Editar despesa"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyActionId === ex.id}
+                            onClick={() => void handleDeleteExpense(ex)}
+                            className="p-1 text-neutral-400 hover:text-red-600 disabled:opacity-50"
+                            title="Remover despesa"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>

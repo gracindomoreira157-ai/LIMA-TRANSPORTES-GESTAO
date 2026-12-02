@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { OperationType, db, handleFirestoreError } from '../lib/firebase';
+import { hasCompanyLogo } from '../lib/companyLogo';
 import { hasCompanyModuleAccess } from '../lib/rbac';
 import {
   ROLE_LABELS,
@@ -28,6 +29,7 @@ import {
   type FreightExpense,
   type GeneralExpense,
   type MovingBudget,
+  type MovingBudgetExpense,
   type Quote,
   type Receivable,
   type Revenue,
@@ -101,6 +103,7 @@ export const SubscriberWorkspace: React.FC = () => {
   const [freightExpenses, setFreightExpenses] = useState<FreightExpense[]>([]);
   const [quotes, setQuotes] = useState<Quote[]>([]);
   const [movingBudgets, setMovingBudgets] = useState<MovingBudget[]>([]);
+  const [movingBudgetExpenses, setMovingBudgetExpenses] = useState<MovingBudgetExpense[]>([]);
   const [revenues, setRevenues] = useState<Revenue[]>([]);
   const [generalExpenses, setGeneralExpenses] = useState<GeneralExpense[]>([]);
   const [receivables, setReceivables] = useState<Receivable[]>([]);
@@ -261,9 +264,25 @@ export const SubscriberWorkspace: React.FC = () => {
           (err) => handleFirestoreError(err, OperationType.LIST, `tenants/${tid}/movingBudgets`)
         )
       );
+      unsubs.push(
+        onSnapshot(
+          makeTenantQuery('movingBudgetExpenses'),
+          (snap) => {
+            const rows = snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<MovingBudgetExpense, 'id'>),
+            }));
+            rows.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+            setMovingBudgetExpenses(rows);
+          },
+          (err) =>
+            handleFirestoreError(err, OperationType.LIST, `tenants/${tid}/movingBudgetExpenses`)
+        )
+      );
     } else {
       setQuotes([]);
       setMovingBudgets([]);
+      setMovingBudgetExpenses([]);
     }
 
     if (allowFinancial) {
@@ -390,8 +409,19 @@ export const SubscriberWorkspace: React.FC = () => {
           </span>
         </div>
 
-        <div className="px-5 py-4 border-b border-neutral-900 space-y-1">
-          <div className="text-xs font-semibold text-white truncate">{tenant.companyName}</div>
+        <div className="px-5 py-4 border-b border-neutral-900 space-y-1.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {hasCompanyLogo(tenant.logoDataUrl) && (
+              <div className="w-8 h-8 rounded-md bg-white p-1 flex items-center justify-center shrink-0">
+                <img
+                  src={tenant.logoDataUrl}
+                  alt={tenant.companyName}
+                  className="max-h-full max-w-full object-contain"
+                />
+              </div>
+            )}
+            <div className="text-xs font-semibold text-white truncate">{tenant.companyName}</div>
+          </div>
           <div className="text-[11px] text-neutral-400 truncate">
             Plano {currentPlan?.name || tenant.planId} ·{' '}
             <span className={isSubscriptionBlocked ? 'text-red-400' : 'text-emerald-400'}>
@@ -596,7 +626,9 @@ export const SubscriberWorkspace: React.FC = () => {
                   receivables={receivables}
                   clients={clients}
                   vehicles={vehicles}
+                  quotes={quotes}
                   movingBudgets={movingBudgets}
+                  movingBudgetExpenses={movingBudgetExpenses}
                   canAccessMovingBudgets={allowQuotes}
                   onNavigate={(t) => setActiveTab(t as SubscriberTab)}
                 />
@@ -604,14 +636,14 @@ export const SubscriberWorkspace: React.FC = () => {
               {effectiveTab === 'clientes' && allowClients && (
                 <ClientsView
                   tenantId={tenant.id}
-                  ownerUid={tenant.ownerUid}
+                  ownerUid={tenant.ownerUid || firebaseUser.uid}
                   clients={clients}
                 />
               )}
               {effectiveTab === 'veiculos' && allowVehicles && (
                 <VehiclesView
                   tenantId={tenant.id}
-                  ownerUid={tenant.ownerUid}
+                  ownerUid={tenant.ownerUid || firebaseUser.uid}
                   vehicles={vehicles}
                   currentPlan={currentPlan}
                   onUpgradePlan={() => setActiveTab('assinatura')}
@@ -620,19 +652,20 @@ export const SubscriberWorkspace: React.FC = () => {
               {effectiveTab === 'fretes' && allowFreights && (
                 <FreightsView
                   tenant={tenant}
-                  ownerUid={tenant.ownerUid}
+                  ownerUid={tenant.ownerUid || firebaseUser.uid}
                   freights={freights}
                   freightExpenses={freightExpenses}
                   clients={clients}
                   vehicles={vehicles}
                   currentPlan={currentPlan}
+                  canAccessFinancial={allowFinancial}
                   onUpgradePlan={() => setActiveTab('assinatura')}
                 />
               )}
               {effectiveTab === 'orcamentos' && allowQuotes && (
                 <QuotesView
                   tenant={tenant}
-                  ownerUid={tenant.ownerUid}
+                  ownerUid={tenant.ownerUid || firebaseUser.uid}
                   quotes={quotes}
                   clients={clients}
                   nextFreightNumber={freights.length + 1}
@@ -644,6 +677,7 @@ export const SubscriberWorkspace: React.FC = () => {
                   tenant={tenant}
                   ownerUid={tenant.ownerUid || firebaseUser.uid}
                   movingBudgets={movingBudgets}
+                  movingBudgetExpenses={movingBudgetExpenses}
                   clients={clients}
                   nextFreightNumber={freights.length + 1}
                   canConvertToFreight={allowFreights}
@@ -653,7 +687,7 @@ export const SubscriberWorkspace: React.FC = () => {
               {effectiveTab === 'financeiro' && allowFinancial && (
                 <FinancialView
                   tenantId={tenant.id}
-                  ownerUid={tenant.ownerUid}
+                  ownerUid={tenant.ownerUid || firebaseUser.uid}
                   revenues={revenues}
                   generalExpenses={generalExpenses}
                   receivables={receivables}

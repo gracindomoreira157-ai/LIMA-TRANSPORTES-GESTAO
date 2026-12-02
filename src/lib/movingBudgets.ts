@@ -4,6 +4,8 @@ import {
   addDaysISO,
   todayISO,
   type MovingBudget,
+  type MovingBudgetExpense,
+  type MovingBudgetExpenseCategory,
   type MovingBudgetStatus,
   type MovingPropertyType,
   type PaymentMethod,
@@ -18,6 +20,16 @@ const VALID_STATUSES = new Set<MovingBudgetStatus>([
   'approved',
   'rejected',
   'converted',
+]);
+const VALID_EXPENSE_CATEGORIES = new Set<MovingBudgetExpenseCategory>([
+  'ajudantes',
+  'combustivel',
+  'embalagem',
+  'pedagio',
+  'alimentacao',
+  'montagem',
+  'manutencao',
+  'outros',
 ]);
 
 export interface MovingBudgetFormInput {
@@ -83,6 +95,28 @@ export interface MovingBudgetDashboardMetrics {
   convertedCount: number;
   totalProposedValue: number;
   totalConvertedValue: number;
+  approvedRevenue: number;
+  approvedExpenses: number;
+  approvedNetProfit: number;
+  averageMarginPercent: number;
+  expensesCount: number;
+}
+
+export interface MovingBudgetExpenseFormInput {
+  category: MovingBudgetExpenseCategory;
+  description: string;
+  amount: number | string;
+  date: string;
+  paymentMethod: PaymentMethod;
+  notes?: string;
+}
+
+export interface MovingBudgetFinancialSummary {
+  revenue: number;
+  totalExpenses: number;
+  netProfit: number;
+  marginPercent: number;
+  expensesCount: number;
 }
 
 export function parseCurrencyNumber(raw: number | string | undefined | null, max = 100_000_000): number {
@@ -363,8 +397,107 @@ export function filterMovingBudgets(
   });
 }
 
+export function canManageMovingBudgetExpenses(status: MovingBudgetStatus): boolean {
+  return status === 'approved' || status === 'converted';
+}
+
+export function createDefaultMovingBudgetExpenseForm(defaultDate?: string): MovingBudgetExpenseFormInput {
+  return {
+    category: 'ajudantes',
+    description: '',
+    amount: '',
+    date: (defaultDate || todayISO()).slice(0, 10),
+    paymentMethod: 'pix',
+    notes: '',
+  };
+}
+
+export type MovingBudgetExpenseBasePayload = Omit<
+  MovingBudgetExpense,
+  'id' | 'tenantId' | 'ownerUid' | 'createdAt' | 'updatedAt'
+>;
+
+export function buildMovingBudgetExpenseWritePayload(params: {
+  budget: Pick<MovingBudget, 'id' | 'code' | 'status'>;
+  input: MovingBudgetExpenseFormInput;
+}): MovingBudgetExpenseBasePayload {
+  const { budget, input } = params;
+  if (!canManageMovingBudgetExpenses(budget.status)) {
+    throw new Error('Aprove o orçamento de mudança antes de lançar despesas.');
+  }
+
+  const description = (input.description || '').trim().slice(0, 160);
+  if (description.length < 2) {
+    throw new Error('Informe uma descrição com pelo menos 2 caracteres.');
+  }
+
+  const amount = parseCurrencyNumber(input.amount, 10_000_000);
+  if (amount <= 0) {
+    throw new Error('Informe um valor maior que R$ 0,00 para a despesa.');
+  }
+
+  const category: MovingBudgetExpenseCategory = VALID_EXPENSE_CATEGORIES.has(input.category)
+    ? input.category
+    : 'outros';
+
+  const paymentMethod: PaymentMethod = VALID_PAYMENT_METHODS.has(input.paymentMethod)
+    ? input.paymentMethod
+    : 'pix';
+
+  const date = (input.date || todayISO()).trim().slice(0, 32);
+  const notes = (input.notes || '').trim().slice(0, 400);
+
+  return {
+    budgetId: budget.id.trim().slice(0, 128),
+    budgetCode: (budget.code || 'MUD').trim().slice(0, 32),
+    category,
+    description,
+    amount,
+    date,
+    paymentMethod,
+    notes,
+  };
+}
+
+export function groupMovingBudgetExpensesByBudget(
+  expenses: MovingBudgetExpense[]
+): Map<string, MovingBudgetExpense[]> {
+  const map = new Map<string, MovingBudgetExpense[]>();
+  for (const exp of expenses) {
+    const list = map.get(exp.budgetId);
+    if (list) {
+      list.push(exp);
+    } else {
+      map.set(exp.budgetId, [exp]);
+    }
+  }
+  return map;
+}
+
+export function summarizeMovingBudgetFinancials(
+  budget: Pick<MovingBudget, 'totalValue'>,
+  expenses: Pick<MovingBudgetExpense, 'amount'>[]
+): MovingBudgetFinancialSummary {
+  const revenue = Number.isFinite(budget.totalValue) ? Math.max(0, budget.totalValue) : 0;
+  const totalExpenses =
+    Math.round(
+      expenses.reduce((acc, item) => acc + (Number.isFinite(item.amount) && item.amount > 0 ? item.amount : 0), 0) *
+        100
+    ) / 100;
+  const netProfit = Math.round((revenue - totalExpenses) * 100) / 100;
+  const marginPercent = revenue > 0 ? Math.round((netProfit / revenue) * 1000) / 10 : 0;
+  return {
+    revenue,
+    totalExpenses,
+    netProfit,
+    marginPercent,
+    expensesCount: expenses.length,
+  };
+}
+
 export function computeMovingBudgetDashboardMetrics(
-  budgets: MovingBudget[]
+  budgets: MovingBudget[],
+  expenses: MovingBudgetExpense[] = []
 ): MovingBudgetDashboardMetrics {
   let sentCount = 0;
   let approvedCount = 0;
@@ -372,18 +505,41 @@ export function computeMovingBudgetDashboardMetrics(
   let convertedCount = 0;
   let totalProposedValue = 0;
   let totalConvertedValue = 0;
+  let approvedRevenue = 0;
+  const approvedBudgetIds = new Set<string>();
 
   for (const b of budgets) {
     const val = Number.isFinite(b.totalValue) ? b.totalValue : 0;
     totalProposedValue += val;
     if (b.status === 'sent' || b.status === 'awaiting_approval') sentCount += 1;
-    if (b.status === 'approved') approvedCount += 1;
+    if (b.status === 'approved') {
+      approvedCount += 1;
+      approvedRevenue += val;
+      approvedBudgetIds.add(b.id);
+    }
     if (b.status === 'rejected') rejectedCount += 1;
     if (b.status === 'converted') {
       convertedCount += 1;
       totalConvertedValue += val;
+      approvedRevenue += val;
+      approvedBudgetIds.add(b.id);
     }
   }
+
+  let approvedExpenses = 0;
+  let expensesCount = 0;
+  for (const exp of expenses) {
+    if (!approvedBudgetIds.has(exp.budgetId)) continue;
+    const amt = Number.isFinite(exp.amount) && exp.amount > 0 ? exp.amount : 0;
+    approvedExpenses += amt;
+    expensesCount += 1;
+  }
+
+  approvedRevenue = Math.round(approvedRevenue * 100) / 100;
+  approvedExpenses = Math.round(approvedExpenses * 100) / 100;
+  const approvedNetProfit = Math.round((approvedRevenue - approvedExpenses) * 100) / 100;
+  const averageMarginPercent =
+    approvedRevenue > 0 ? Math.round((approvedNetProfit / approvedRevenue) * 1000) / 10 : 0;
 
   return {
     totalCount: budgets.length,
@@ -393,6 +549,11 @@ export function computeMovingBudgetDashboardMetrics(
     convertedCount,
     totalProposedValue: Math.round(totalProposedValue * 100) / 100,
     totalConvertedValue: Math.round(totalConvertedValue * 100) / 100,
+    approvedRevenue,
+    approvedExpenses,
+    approvedNetProfit,
+    averageMarginPercent,
+    expensesCount,
   };
 }
 

@@ -4,10 +4,7 @@ import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const SUPERADMIN_EMAIL = 'gracindomoreira157@gmail.com';
-export const SUPERADMIN_EMAILS = [
-  'gracindomoreira157@gmail.com',
-  'vivendodemotos@gmail.com',
-] as const;
+export const SUPERADMIN_EMAILS = ['gracindomoreira157@gmail.com'] as const;
 
 export function isConfiguredSuperAdminEmail(email?: string | null): boolean {
   const normalized = (email || '').trim().toLowerCase();
